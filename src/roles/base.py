@@ -29,6 +29,7 @@ class RoleDeps:
     db_session_factory: Any  # async context manager get_db
     prompts_dir: Path
     openai_api_key: str | None = None
+    office: Any = None  # src.office.Office — общая канцелярия (суд, совет, апелляции, прецеденты)
 
 
 class RoleBot(commands.Bot, ABC):
@@ -47,10 +48,16 @@ class RoleBot(commands.Bot, ABC):
         self.add_listener(self._law_on_message, "on_message")
         self.add_listener(self._law_on_raw_change, "on_raw_message_edit")
         self.add_listener(self._law_on_raw_change, "on_raw_message_delete")
+        # Сообщения людей в каналах органов (голоса судей) — в канцелярию; обрабатывает ровно один бот
+        self.add_listener(self._office_on_message, "on_message")
 
     @property
     def config(self) -> Any:
         return self.deps.config
+
+    @property
+    def office(self) -> Any:
+        return self.deps.office
 
     @property
     def prompts_dir(self) -> Path:
@@ -99,12 +106,21 @@ class RoleBot(commands.Bot, ABC):
     async def on_ready(self) -> None:
         if self.user:
             register_bot(self.role_key, self.user.id)
+        if self.office is not None:
+            self.office.gateway.register(self.role_key, self)
         guild = self.get_guild(self.config.guild_id) if self.config.guild_id else None
         logger.info("Бот %s вошёл как %s; сервер: %s", self.role_key, self.user, getattr(guild, "name", "НЕ НАЙДЕН (проверь guild_id и приглашение бота)"))
 
     async def _law_on_message(self, message: Any) -> None:
         if message.guild and law_cache.is_law_channel(self.config, message.channel):
             law_cache.invalidate(message.guild.id)
+
+    async def _office_on_message(self, message: Any) -> None:
+        if self.office is not None and not message.author.bot and message.guild:
+            try:
+                await self.office.on_human_message(self.role_key, message)
+            except Exception:
+                logger.exception("Канцелярия: ошибка обработки сообщения")
 
     async def _law_on_raw_change(self, payload: Any) -> None:
         guild_id = getattr(payload, "guild_id", None)

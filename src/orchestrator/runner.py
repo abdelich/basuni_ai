@@ -1,6 +1,7 @@
 """
 Оркестратор: загрузка конфига, инициализация БД, запуск всех включённых ролей в одном event loop.
-Боты общаются через общую шину событий (src/core/runtime.py) и общую БД.
+Боты общаются через общую шину событий (src/core/runtime.py) и общую БД; процессы органов власти
+(суд, совет, апелляции, прецеденты, сроки) ведёт общая канцелярия (src/office).
 """
 from __future__ import annotations
 
@@ -10,6 +11,7 @@ from pathlib import Path
 
 from src.core.config import load_config
 from src.core.db import async_init_db, get_db, init_db
+from src.office import Office
 from src.roles import ROLE_REGISTRY, load_all_roles
 from src.roles.base import RoleBot, RoleDeps
 
@@ -51,7 +53,9 @@ async def _start_bot(role_key: str, bot: RoleBot, token: str) -> None:
 async def _run_bots(config) -> None:
     await async_init_db()
     prompts_dir = Path(__file__).resolve().parents[2] / "prompts"
-    deps = RoleDeps(config=config, db_session_factory=get_db, prompts_dir=prompts_dir, openai_api_key=config.openai_api_key)
+    office = Office(config)
+    deps = RoleDeps(config=config, db_session_factory=get_db, prompts_dir=prompts_dir, openai_api_key=config.openai_api_key,
+                    office=office)
 
     tasks = []
     for role_key in config.enabled_roles:
@@ -71,5 +75,5 @@ async def _run_bots(config) -> None:
         logger.error("Нет ботов для запуска. Проверьте enabled_roles и токены в .env")
         return
     if "elder" not in config.enabled_roles:
-        logger.warning("Старейшина не включён: дела не будут подаваться в суд, а голоса судей — подсчитываться.")
-    await asyncio.gather(*tasks)
+        logger.warning("Старейшина не включён: дела не будут подаваться в суд, а голоса за отсутствующих — подаваться.")
+    await asyncio.gather(office.run(), *tasks)

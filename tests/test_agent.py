@@ -86,3 +86,35 @@ def test_tool_priority_and_stop_after():
 def test_no_api_key():
     result = asyncio.run(Agent("S", [], api_key=None).run([{"role": "user", "content": "x"}]))
     assert not result.ok
+
+
+def test_finish_tool_allows_lookups_then_forces_final_call():
+    looked = []
+
+    async def lookup(query=""):
+        looked.append(query)
+        return "id=10"
+
+    log = []
+    client = FakeClient([
+        response(calls=[tool_call("lookup", {"query": "1mpol"})]),  # справка
+        response(content="Думаю…"),                                 # текст вместо финального вызова
+        response(calls=[tool_call("cast_vote", {"vote": "no", "reasoning": "ст. 3"})]),
+    ])
+    agent = Agent("S", [Tool("lookup", "", build_parameters({"query": ("string", "q")}), lookup), make_tool(log)],
+                  client=client, model="m", max_tool_rounds=5)
+    result = asyncio.run(agent.run([{"role": "user", "content": "x"}], finish_tool="cast_vote"))
+    assert looked == ["1mpol"] and log == [("no", "ст. 3")]
+    assert [r["tool_choice"] for r in client.requests] == [
+        "auto", "auto", {"type": "function", "function": {"name": "cast_vote"}}]
+    assert any(m.get("content") == "Заверши работу вызовом cast_vote." for m in client.requests[2]["messages"])
+    assert result.called("cast_vote")
+
+
+def test_finish_tool_forced_on_last_round():
+    client = FakeClient([
+        response(calls=[tool_call("cast_vote", {"vote": "yes"})]),
+    ])
+    agent = Agent("S", [make_tool([])], client=client, model="m", max_tool_rounds=1)
+    asyncio.run(agent.run([{"role": "user", "content": "x"}], finish_tool="cast_vote"))
+    assert client.requests[0]["tool_choice"] == {"type": "function", "function": {"name": "cast_vote"}}

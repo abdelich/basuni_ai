@@ -18,7 +18,10 @@ class ElderCase(Base):
     guild_case_number = Column(Integer, nullable=True)  # «дело №N» для людей; id — внутренний
     guild_id = Column(BigInteger, nullable=False, index=True)
     case_type = Column(String(64), nullable=False)
-    status = Column(String(64), nullable=False, default="open")  # open, closed
+    status = Column(String(64), nullable=False, default="open")  # open, closed (производное от stage)
+    # Стадия дела (машина состояний — см. services/cases.py: STAGES, transition)
+    stage = Column(String(32), nullable=True, index=True)
+    stage_changed_at = Column(DateTime, nullable=True)
 
     author_id = Column(BigInteger, nullable=False, index=True)
     channel_id = Column(BigInteger, nullable=False)
@@ -43,7 +46,7 @@ class ElderCase(Base):
     court_deadline_hours = Column(Integer, nullable=True)  # устаревшее; новые дела используют minutes
     court_deadline_minutes = Column(Integer, nullable=True)
     court_deadline_expired_at = Column(DateTime, nullable=True)
-    deadline_escalation_at = Column(DateTime, nullable=True)
+    deadline_escalation_at = Column(DateTime, nullable=True)  # когда последний раз запрошен голос старейшины
     last_reminder_at = Column(DateTime, nullable=True)
 
     # Решение суда
@@ -73,10 +76,59 @@ class ElderCaseCourtVote(Base):
     vote = Column(String(16), nullable=False)  # yes | no
     message_id = Column(BigInteger, nullable=True)
     voted_at = Column(DateTime, nullable=True)
-    source = Column(String(16), nullable=True)  # human | ai
+    source = Column(String(16), nullable=True)  # human | ai | elder (старейшина вместо отсутствующего судьи)
     reasoning = Column(Text, nullable=True)
 
     __table_args__ = (UniqueConstraint("case_id", "judge_id", name="uq_elder_case_judge"),)
+
+
+class CaseEvent(Base):
+    """Журнал дела: каждая смена стадии и значимое событие (история дела для граждан и апелляций)."""
+    __tablename__ = "case_events"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    guild_id = Column(BigInteger, nullable=False, index=True)
+    case_id = Column(Integer, nullable=False, index=True)  # ElderCase.id
+    at = Column(DateTime, nullable=False)
+    event = Column(String(64), nullable=False)
+    stage_from = Column(String(32), nullable=True)
+    stage_to = Column(String(32), nullable=True)
+    actor_id = Column(BigInteger, nullable=True)
+    actor_kind = Column(String(16), nullable=True)  # citizen | elder | judge | ai_judge | council | system
+    details = Column(Text, nullable=True)
+
+
+class CaseAppeal(Base):
+    """Апелляция по процедуре суда (ст. IV): одна на дело."""
+    __tablename__ = "case_appeals"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    guild_id = Column(BigInteger, nullable=False, index=True)
+    case_id = Column(Integer, nullable=False, index=True)  # ElderCase.id
+    appellant_id = Column(BigInteger, nullable=False)
+    grounds = Column(Text, nullable=False)
+    filed_at = Column(DateTime, nullable=False)
+    decision = Column(String(32), nullable=True)  # confirm_process | return_to_court | send_to_council
+    reasoning = Column(Text, nullable=True)
+    decided_at = Column(DateTime, nullable=True)
+    decision_requested_at = Column(DateTime, nullable=True)
+
+    __table_args__ = (UniqueConstraint("case_id", name="uq_case_appeal_case"),)
+
+
+class Precedent(Base):
+    """Судебный прецедент, опубликованный по решению суда."""
+    __tablename__ = "precedents"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    guild_id = Column(BigInteger, nullable=False, index=True)
+    number = Column(Integer, nullable=False)
+    case_id = Column(Integer, nullable=False, index=True)  # ElderCase.id
+    outcome = Column(String(32), nullable=True)
+    message_id = Column(BigInteger, nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+
+    __table_args__ = (UniqueConstraint("guild_id", "case_id", name="uq_precedent_case"),)
 
 
 class ElderCourtLog(Base):
@@ -109,7 +161,8 @@ class CouncilCase(Base):
     source_message_id = Column(BigInteger, nullable=False, index=True)
     elder_case_id = Column(Integer, nullable=True)  # ElderCase.id, если дело пришло от старейшины
     content = Column(Text, nullable=True)
-    status = Column(String(32), nullable=False, default="open")  # open, approved, rejected, executed
+    # open → approved | rejected; approved → executing → executed | execution_failed
+    status = Column(String(32), nullable=False, default="open")
     created_at = Column(DateTime, server_default=func.now())
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
     result_at = Column(DateTime, nullable=True)
@@ -117,6 +170,12 @@ class CouncilCase(Base):
     execution_at = Column(DateTime, nullable=True)
     nudge_1vote_sent_at = Column(DateTime, nullable=True)
     nudge_2votes_sent_at = Column(DateTime, nullable=True)
+    deadline_at = Column(DateTime, nullable=True)  # срок голосования; после него недостающие голоса подаёт старейшина
+    elder_vote_requested_at = Column(DateTime, nullable=True)
+    execution_requested_at = Column(DateTime, nullable=True)
+    executor_role = Column(String(32), nullable=True)
+    plan = Column(Text, nullable=True)  # JSON: план исполнения
+    report = Column(Text, nullable=True)  # итог исполнения
 
     __table_args__ = (UniqueConstraint("guild_id", "source_channel_id", "source_message_id", name="uq_council_case_source"),)
 
@@ -128,7 +187,8 @@ class CouncilVote(Base):
     id = Column(Integer, primary_key=True, autoincrement=True)
     case_id = Column(Integer, nullable=False, index=True)
     guild_id = Column(BigInteger, nullable=False, index=True)
-    member_index = Column(Integer, nullable=False)  # 1, 2 или 3
+    member_index = Column(Integer, nullable=False)  # место в совете: 1, 2 или 3
+    voter_kind = Column(String(16), nullable=True)  # member | elder (старейшина вместо отсутствующего члена)
     vote = Column(String(16), nullable=False)  # yes | no
     deliberation_text = Column(Text, nullable=True)
     created_at = Column(DateTime, server_default=func.now())

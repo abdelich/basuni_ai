@@ -16,7 +16,8 @@ def test_tally_outcome():
 
 async def _case_in_court(text="Законопроект о роли Наблюдатель"):
     case = await case_svc.create_case(GUILD_ID, 42, 101, None, text, "bill", decision="referendum_approved", reasoning="ст. 19")
-    await case_svc.update_case(case.id, sent_to_court_at=utcnow(), court_deadline_minutes=60)
+    assert await case_svc.transition(case.id, case_svc.IN_COURT, event="sent_to_court",
+                                     sent_to_court_at=utcnow(), court_deadline_minutes=60)
     return await case_svc.get_case(GUILD_ID, case.id)
 
 
@@ -48,16 +49,32 @@ def test_rejected_closes_case():
     async def body():
         case = await _case_in_court()
         assert await court_svc.finalize(case.id, court_svc.REJECTED)
-        assert (await case_svc.get_case(GUILD_ID, case.id)).status == "closed"
+        fresh = await case_svc.get_case(GUILD_ID, case.id)
+        assert fresh.status == "closed" and fresh.stage == case_svc.COURT_REJECTED
     run_db(body)
 
 
-def test_return_to_elder_and_retrial():
+def test_votes_after_deadline_only_from_elder():
+    async def body():
+        case = await _case_in_court()
+        await case_svc.update_case(case.id, sent_to_court_at=utcnow() - timedelta(minutes=61))
+        assert not await court_svc.record_vote(GUILD_ID, case.id, 1, "yes")
+        assert not await court_svc.record_vote(GUILD_ID, case.id, 2, "yes", source=court_svc.AI)
+        assert await court_svc.record_vote(GUILD_ID, case.id, 9, "yes", source=court_svc.ELDER, reasoning="ст. 19")
+        t = await court_svc.tally(case.id, 2)
+        # голос старейшины занимает место отсутствующих: решение по поданным голосам
+        assert t.elder_voted and t.judge_votes == 0 and t.outcome == court_svc.APPROVED
+    run_db(body)
+
+
+def test_split_returns_to_elder_and_retrial():
     async def body():
         case = await _case_in_court()
         await court_svc.record_vote(GUILD_ID, case.id, 1, "yes")
-        assert await court_svc.return_to_elder(case.id, "срок истёк", deadline_expired=True)
-        assert not await court_svc.return_to_elder(case.id, "ещё раз")
+        await court_svc.record_vote(GUILD_ID, case.id, 2, "no")
+        assert (await court_svc.tally(case.id, 2)).outcome == court_svc.SPLIT
+        assert await court_svc.finalize(case.id, court_svc.SPLIT, summary="за; против")
+        assert not await court_svc.finalize(case.id, court_svc.SPLIT)
         assert [c.id for c in await case_svc.cases_awaiting_elder(GUILD_ID)] == [case.id]
         assert await case_svc.pending_court_cases(GUILD_ID) == []
 

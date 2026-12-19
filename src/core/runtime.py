@@ -1,9 +1,8 @@
 """
-Общее состояние процесса оркестратора: шина событий между ботами и реестр «своих» ботов.
+Общее состояние процесса: шина событий между ботами и реестр ID наших ботов.
 
-Все боты работают в одном процессе (один event loop), поэтому вместо разбора текста сообщений
-друг друга они обмениваются событиями: старейшина → судьи («дело передано в суд»),
-судья → старейшина («голос записан»), старейшина → совет («передать на исполнение») и т.д.
+Все боты работают в одном процессе, поэтому органы власти общаются событиями, а не разбором
+сообщений друг друга в Discord. Сообщения в каналах остаются — для людей.
 """
 from __future__ import annotations
 
@@ -14,13 +13,15 @@ from typing import Any, Awaitable, Callable
 
 logger = logging.getLogger("basuni.runtime")
 
-Handler = Callable[..., Awaitable[None]]
+Handler = Callable[..., Awaitable[Any]]
 
-# Имена событий
-CASE_SENT_TO_COURT = "case_sent_to_court"          # guild_id, case_id
-COURT_VOTE_RECORDED = "court_vote_recorded"        # guild_id, case_id
-COUNCIL_CASE_REQUESTED = "council_case_requested"  # guild_id, source_channel_id, source_message_id, content, elder_case_id
-COUNCIL_VOTE_MISSING = "council_vote_missing"      # guild_id, case_id, member_index
+# --- События ---
+CASE_SENT_TO_COURT = "case_sent_to_court"                    # guild_id, case_id → ИИ-судьи голосуют
+ELDER_VOTE_REQUESTED = "elder_vote_requested"                # guild_id, body (court|council), case_id → старейшина голосует
+RETURNED_CASE_DECISION_REQUESTED = "returned_case_decision"  # guild_id, case_id, reason → старейшина решает
+APPEAL_FILED = "appeal_filed"                                # guild_id, appeal_id → старейшина решает апелляцию
+COUNCIL_CASE_OPENED = "council_case_opened"                  # guild_id, council_case_id → члены совета голосуют
+COUNCIL_EXECUTION_REQUESTED = "council_execution_requested"  # guild_id, council_case_id → один из совета исполняет
 
 
 class EventBus:
@@ -41,19 +42,25 @@ class EventBus:
         try:
             await handler(**payload)
         except Exception:
-            logger.exception("Ошибка обработчика события %s (%s)", event, getattr(handler, "__qualname__", handler))
+            logger.exception("Ошибка обработчика события %s", event)
 
     def publish(self, event: str, **payload: Any) -> list[asyncio.Task]:
-        """Запустить всех подписчиков в фоне. Возвращает задачи (их можно дождаться в тестах)."""
+        """Запустить обработчики в фоне. Возвращает задачи (тесты могут их дождаться)."""
+        handlers = list(self._handlers.get(event, []))
+        if not handlers:
+            logger.debug("Событие %s без подписчиков", event)
         tasks = []
-        for handler in list(self._handlers.get(event, [])):
+        for handler in handlers:
             task = asyncio.get_running_loop().create_task(self._run(event, handler, payload))
             self._tasks.add(task)
             task.add_done_callback(self._tasks.discard)
             tasks.append(task)
-        if not tasks:
-            logger.debug("Событие %s без подписчиков", event)
         return tasks
+
+    async def drain(self) -> None:
+        """Дождаться всех запущенных обработчиков (для тестов)."""
+        while self._tasks:
+            await asyncio.gather(*list(self._tasks), return_exceptions=True)
 
 
 bus = EventBus()

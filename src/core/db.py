@@ -102,6 +102,18 @@ async def async_init_db() -> None:
         # Номер дела для старых записей без guild_case_number
         await conn.execute(text("UPDATE elder_cases SET guild_case_number = id WHERE guild_case_number IS NULL"))
         await conn.execute(text("UPDATE elder_cases SET returned_to_court_count = 0 WHERE returned_to_court_count IS NULL"))
+        # Стадия для дел, созданных до появления машины состояний (выводится из старых полей)
+        await conn.execute(text(
+            "UPDATE elder_cases SET stage = CASE "
+            " WHEN sent_to_council_at IS NOT NULL THEN 'in_council'"
+            " WHEN court_result = 'rejected' THEN 'court_rejected'"
+            " WHEN returned_to_elder_at IS NOT NULL AND returned_decision IS NULL THEN 'returned'"
+            " WHEN status = 'closed' THEN 'closed'"
+            " WHEN court_result = 'approved' THEN 'court_approved'"
+            " WHEN sent_to_court_at IS NOT NULL AND court_decided_at IS NULL THEN 'in_court'"
+            " ELSE 'accepted' END "
+            "WHERE stage IS NULL"
+        ))
 
 
 async def dispose_db() -> None:

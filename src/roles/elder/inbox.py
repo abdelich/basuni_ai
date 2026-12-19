@@ -136,6 +136,8 @@ async def handle_inbox_message(bot: "ElderBot", message: Any) -> None:
     ]
     if looks_like_petition(content):
         parts.append("Подсказка: сообщение похоже на заявку (законопроект/референдум/инициатива) — реши: accept_petition или reject_petition.")
+    if "апелляц" in content.lower() or "обжал" in content.lower():
+        parts.append("Подсказка: гражданин, похоже, обжалует решение суда — если указан номер дела и доводы, вызови file_appeal.")
     parts.append(f"Сообщение: {content}")
     user_turn = {"role": "user", "content": "\n".join(parts)}
 
@@ -150,6 +152,7 @@ async def handle_inbox_message(bot: "ElderBot", message: Any) -> None:
         "message_id": message.id,
         "message_content": content,
         "current_case_id": branch_case_id,
+        "author_has_pmj": True,  # без ПМЖ обращение отклонено выше
     })
     agent = bot.make_agent(bot.load_system_prompt(), make_elder_tools(ctx, mode="inbox"),
                            context_blocks=[law, brief], max_tool_rounds=8, name="elder")

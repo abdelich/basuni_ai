@@ -1,9 +1,6 @@
-import asyncio
-
 import discord  # type: ignore[reportMissingImports]
 
 from src.core.runtime import register_bot, reset_runtime
-from src.core.tools import Tool
 from src.roles.council.guard import ExecutionGuard
 from tests.fakes import CH, GUILD_ID, ROLE, FakeBot, FakeChannel, make_config
 
@@ -55,26 +52,24 @@ def test_own_bots_and_owner_untouchable():
     reset_runtime()
 
 
-def test_destructive_limit_and_wrap():
+def test_check_plan_counts_destructive_and_protects():
     guard, _ = make_guard(max_destructive_actions=2)
-    calls = []
-
-    async def ban(member_id, reason=""):
-        calls.append(member_id)
-        return "Участник забанен."
-
-    async def info():
-        return "ok"
-
-    tools = guard.wrap([Tool("ban_member", "", {}, ban), Tool("get_channels_list", "", {}, info)])
-    by_name = {t.name: t for t in tools}
-
-    async def run():
-        results = [await by_name["ban_member"].execute(member_id=i) for i in (11, 12, 13)]
-        return results, await by_name["get_channels_list"].execute()
-
-    results, info_result = asyncio.run(run())
-    assert calls == [11, 12]
-    assert results[2].startswith("ЗАБЛОКИРОВАНО")
-    assert info_result == "ok"
-    assert len(guard.blocked) == 1
+    steps = [
+        ("ban_member", {"member_id": 11}),
+        ("create_role", {"name": "Наблюдатель", "permissions_value": 0}),
+        ("ban_member", {"member_id": 12}),
+        ("ban_member", {"member_id": 13}),  # третий разрушительный — сверх лимита
+        ("delete_channel", {"channel_id": CH["court_inbox"]}),  # служебный канал
+        ("add_role_to_member", {"member_id": 5, "role_id": "Ещё не создана"}),  # имя — проверим при выполнении
+    ]
+    reasons = guard.check_plan(steps)
+    assert reasons[0] is None and reasons[1] is None and reasons[2] is None
+    assert "лимит" in reasons[3]
+    assert "служебный" in reasons[4]
+    assert reasons[5] is None
+    guard.record("ban_member", True)
+    guard.record("ban_member", True)
+    assert "лимит" in guard.check("kick_member", {"member_id": 14})
+    register_bot("elder", 4242)
+    assert guard.check("remove_all_roles", {"member_id": 4242})  # бот государства
+    reset_runtime()

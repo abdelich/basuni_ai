@@ -56,13 +56,13 @@ class CourtSettings:
     judges_required: int = 2
     deadline_hours: float = 16.0
     reminder_interval_minutes: int = 120
-    # Что делать, когда суд одобрил дело: send_to_council — старейшина передаёт в совет на исполнение; none — ничего
+    # Что делать, когда суд одобрил дело: send_to_council — передать в совет на исполнение; none — только опубликовать
     on_approved: str = "send_to_council"
-    # Что делать при истечении срока суда: send_to_council — сразу в совет; ask_elder — старейшина решает сам (LLM)
-    on_deadline_expired: str = "send_to_council"
     # Что делать, когда судьи разошлись: ask_elder — старейшина решает (LLM); send_to_council — сразу в совет
     on_split: str = "ask_elder"
     ai_vote_delay_seconds: int = 5
+    # Срок истёк, а голосов не хватает: недостающий голос подаёт старейшина; если он не ответил — повторный запрос через N мин
+    elder_vote_retry_minutes: int = 10
 
     @property
     def deadline_minutes(self) -> int:
@@ -90,6 +90,24 @@ class CouncilSettings:
     protect_config_roles: bool = True
     extra_protected_channel_ids: tuple[int, ...] = field(default_factory=tuple)
     extra_protected_role_ids: tuple[int, ...] = field(default_factory=tuple)
+    # Срок голосования совета; после него недостающие голоса подаёт старейшина (если исход ещё не ясен)
+    vote_deadline_minutes: int = 60
+    # Сколько шагов поиска (участники, роли, каналы) у исполнителя перед планом
+    planner_max_rounds: int = 6
+
+
+@dataclass(frozen=True)
+class AppealSettings:
+    # Сколько часов после решения суда можно подать апелляцию по процедуре
+    window_hours: int = 72
+
+
+@dataclass(frozen=True)
+class PrecedentSettings:
+    enabled: bool = True
+    # Публиковать прецедент и по отклонённым делам (иначе — только по одобренным)
+    include_rejected: bool = True
+    channel_key: str = "law_judicial_precedents"
 
 
 class Config:
@@ -236,9 +254,9 @@ class Config:
             deadline_hours=deadline_hours,
             reminder_interval_minutes=max(1, _as_int(court.get("reminder_interval_minutes"), CourtSettings.reminder_interval_minutes)),
             on_approved=str(court.get("on_approved") or CourtSettings.on_approved),
-            on_deadline_expired=str(court.get("on_deadline_expired") or CourtSettings.on_deadline_expired),
             on_split=str(court.get("on_split") or CourtSettings.on_split),
             ai_vote_delay_seconds=max(0, _as_int(court.get("ai_vote_delay_seconds"), CourtSettings.ai_vote_delay_seconds)),
+            elder_vote_retry_minutes=max(1, _as_int(court.get("elder_vote_retry_minutes"), CourtSettings.elder_vote_retry_minutes)),
         )
 
     # --- Совет ---
@@ -252,7 +270,29 @@ class Config:
             protect_config_roles=bool(c.get("protect_config_roles", True)),
             extra_protected_channel_ids=tuple(_as_int(x, 0) for x in (c.get("protected_channel_ids") or []) if _as_int(x, 0)),
             extra_protected_role_ids=tuple(_as_int(x, 0) for x in (c.get("protected_role_ids") or []) if _as_int(x, 0)),
+            vote_deadline_minutes=max(1, _as_int(c.get("vote_deadline_minutes"), CouncilSettings.vote_deadline_minutes)),
+            planner_max_rounds=max(1, _as_int(c.get("planner_max_rounds"), CouncilSettings.planner_max_rounds)),
         )
+
+    # --- Апелляции, прецеденты, канцелярия ---
+    def appeal_settings(self) -> AppealSettings:
+        a = self._raw.get("appeals") or {}
+        return AppealSettings(window_hours=max(1, _as_int(a.get("window_hours"), AppealSettings.window_hours)))
+
+    def precedent_settings(self) -> PrecedentSettings:
+        p = self._raw.get("precedents") or {}
+        return PrecedentSettings(
+            enabled=bool(p.get("enabled", True)),
+            include_rejected=bool(p.get("include_rejected", True)),
+            channel_key=str(p.get("channel_key") or PrecedentSettings.channel_key),
+        )
+
+    @property
+    def office_check_interval_minutes(self) -> int:
+        """Как часто канцелярия проверяет сроки, напоминания и незавершённые дела."""
+        office = self._raw.get("office") or {}
+        elder = (self._raw.get("roles") or {}).get("elder") or {}
+        return max(1, _as_int(office.get("check_interval_minutes", elder.get("deadline_check_interval_minutes")), 2))
 
     def get(self, key: str, default: Any = None) -> Any:
         return self._raw.get(key, default)

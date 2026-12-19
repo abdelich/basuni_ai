@@ -3,7 +3,8 @@
 
 - Узнаёт о новом деле через событие CASE_SENT_TO_COURT (без разбора текста канала).
 - Решает только по закону сервера; голос — структурированный вызов cast_vote (за/против + обоснование).
-- Голос пишется в БД и публикуется в канале суда ответом на сообщение дела; старейшина подсчитывает голоса.
+- Голос пишется через канцелярию (src/office/court.py), публикуется в канале суда ответом на сообщение дела;
+  канцелярия подсчитывает голоса и выносит решение.
 - При старте и периодически доголосовывает по делам, пропущенным, пока бот был выключен.
 - На упоминание в канале суда отвечает (поясняет позицию по закону).
 """
@@ -17,7 +18,7 @@ from discord import Message  # type: ignore[reportMissingImports]
 
 from src.core.discord_guild import has_role
 from src.core.messaging import send_long
-from src.core.runtime import CASE_SENT_TO_COURT, COURT_VOTE_RECORDED, bus
+from src.core.runtime import CASE_SENT_TO_COURT, bus
 from src.core.tools import Tool, build_parameters
 from src.roles.base import RoleBot, RoleDeps
 from src.services import cases as case_svc
@@ -62,6 +63,8 @@ class JudgeBot(RoleBot):
             try:
                 guild_id = self.config.guild_id
                 for case in await case_svc.pending_court_cases(guild_id):
+                    if case_svc.is_deadline_passed(case):
+                        continue  # после срока голосует только старейшина
                     if not await court_svc.has_voted(case.id, self.user.id):
                         await self.deliberate(guild_id, case.id)
             except Exception:
@@ -74,8 +77,8 @@ class JudgeBot(RoleBot):
             if vote not in ("yes", "no"):
                 return "vote: yes (за) или no (против). Воздержаний нет."
             reasoning = (reasoning or "").strip() or "без обоснования"
-            if not await court_svc.record_vote(guild_id, case.id, self.user.id, vote, source="ai", reasoning=reasoning):
-                return "Дело уже не в суде — голос не принят."
+            if not await self.office.court.submit_vote(guild_id, case.id, self.user.id, vote, source=court_svc.AI, reasoning=reasoning):
+                return "Дело уже не в суде или срок истёк — голос не принят."
             outcome["vote"] = vote
             channel = self.get_channel(self.court_channel_id or 0)
             if channel is not None:
@@ -93,7 +96,7 @@ class JudgeBot(RoleBot):
                     await send_long(channel, text, reference=reference)
                 except Exception:
                     logger.exception("ИИ-судья: не удалось опубликовать голос")
-            bus.publish(COURT_VOTE_RECORDED, guild_id=guild_id, case_id=case.id)
+            await self.office.court.evaluate(guild_id, case.id)
             return "Голос записан и опубликован."
 
         return Tool(
@@ -109,7 +112,9 @@ class JudgeBot(RoleBot):
         self._busy.add(case_id)
         try:
             case = await case_svc.get_case(guild_id, case_id)
-            if case is None or not await court_svc.is_case_pending(case_id) or await court_svc.has_voted(case_id, self.user.id):
+            if case is None or case.stage != case_svc.IN_COURT or case_svc.is_deadline_passed(case):
+                return
+            if await court_svc.has_voted(case_id, self.user.id):
                 return
             n = case_svc.case_number(case)
             retrial = (case.returned_to_court_count or 0) > 0
@@ -117,6 +122,7 @@ class JudgeBot(RoleBot):
                 f"[ ДЕЛО №{n} ]\nТип: {case_svc.type_label(case.case_type)}\nОбратился: <@{case.author_id}>\n"
                 f"Решение старейшины: передать в суд. Обоснование старейшины: {case.elder_reasoning or '—'}\n"
                 + (f"ВНИМАНИЕ: повторное рассмотрение. {case.sent_to_court_content.splitlines()[0] if case.sent_to_court_content else ''}\n" if retrial else "")
+                + (f"История дела: {'; '.join(e.event for e in await case_svc.history(case.id))}\n" if retrial else "")
                 + f"\nСуть обращения:\n{case.initial_content or '—'}\n\nВынеси решение через cast_vote."
             )
             outcome: dict[str, Any] = {}

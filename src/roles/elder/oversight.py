@@ -1,5 +1,6 @@
 """
-Надзор старейшины за каналами суда, совета и других органов.
+Надзор старейшины за каналами совета, решений суда и других органов (голоса судей в канале суда
+обрабатывает канцелярия, src/office/court.py).
 
 Проверки по ролям (кто вправе голосовать, публиковать решения, направлять указы) — детерминированные,
 без LLM. Модель вызывается только там, где нужна оценка смысла (относится ли решение к реальному делу,
@@ -13,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 from src.core.discord_guild import author_block, has_role, resolve_member
 from src.core.tools import Tool, build_parameters
 from src.services import cases as case_svc
+from src.services.journal import log_event
 
 if TYPE_CHECKING:
     from src.roles.elder.bot import ElderBot
@@ -65,9 +67,9 @@ async def _reject(bot: "ElderBot", message: Any, reason: str, event: str = "inte
         await message.add_reaction("👎")
     except Exception:
         pass
-    await bot.log_event(message.guild.id, message.channel.id, message.id, message.author.id, event, reason[:500], None, legitimacy="rejected")
+    await log_event(message.guild.id, message.channel.id, message.id, message.author.id, event, reason[:500], None, legitimacy="rejected")
     if bot.config.role_config(bot.role_key).get("oversight_announce", False):
-        await bot.court.post_decision(f"**Надзор:** действие в #{message.channel.name} от <@{message.author.id}> нелегитимно. {reason}")
+        await bot.office.post_elder_decision(f"**Надзор:** действие в #{message.channel.name} от <@{message.author.id}> нелегитимно. {reason}")
 
 
 async def handle_watched_message(bot: "ElderBot", message: Any) -> None:
@@ -79,17 +81,12 @@ async def handle_watched_message(bot: "ElderBot", message: Any) -> None:
     roles = cfg.role_ids()
     use_llm = bool(cfg.role_config(bot.role_key).get("oversight_llm", True))
 
-    # Канал суда: голоса судей (детерминированно)
-    if channel_id == bot.court.court_channel_id:
-        await bot.court.handle_court_message(message, member)
-        return
-
     key = _channel_key(cfg, channel_id)
     if channel_id == cfg.channel_for_role(bot.role_key, "notify_council"):
         if not has_role(member, roles.get("elder")):
             await _reject(bot, message, "Направлять указы на исполнение в совет вправе только старейшины.")
         else:
-            await bot.log_event(guild.id, channel_id, message.id, message.author.id, "elder_order", (message.content or "")[:400], None, legitimacy="approved")
+            await log_event(guild.id, channel_id, message.id, message.author.id, "elder_order", (message.content or "")[:400], None, legitimacy="approved")
         return
 
     if key in ("court_decisions", "law_judicial_precedents"):
@@ -109,17 +106,17 @@ async def handle_watched_message(bot: "ElderBot", message: Any) -> None:
             if verdict and not verdict[0]:
                 await _reject(bot, message, verdict[1] or "Решение не относится к поступившему делу.")
                 return
-        await bot.log_event(guild.id, channel_id, message.id, message.author.id, "court_publication", (message.content or "")[:400], None, legitimacy="approved")
+        await log_event(guild.id, channel_id, message.id, message.author.id, "court_publication", (message.content or "")[:400], None, legitimacy="approved")
         return
 
     # Прочие каналы надзора (прокурор, КПП, рефералы и т.д.)
     if not use_llm or len((message.content or "").strip()) < 5:
-        await bot.log_event(guild.id, channel_id, message.id, message.author.id, "message", (message.content or "")[:400], None)
+        await log_event(guild.id, channel_id, message.id, message.author.id, "message", (message.content or "")[:400], None)
         return
     verdict = await _llm_verdict(bot, message, member, "Оцени, легитимно ли это действие/обращение по закону сервера и полномочиям автора.", with_law=True)
     if verdict is None:
-        await bot.log_event(guild.id, channel_id, message.id, message.author.id, "message", (message.content or "")[:400], None)
+        await log_event(guild.id, channel_id, message.id, message.author.id, "message", (message.content or "")[:400], None)
     elif verdict[0]:
-        await bot.log_event(guild.id, channel_id, message.id, message.author.id, "message", (message.content or "")[:400], None, legitimacy="approved")
+        await log_event(guild.id, channel_id, message.id, message.author.id, "message", (message.content or "")[:400], None, legitimacy="approved")
     else:
         await _reject(bot, message, verdict[1] or "Нарушение закона сервера.")

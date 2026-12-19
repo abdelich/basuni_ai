@@ -8,6 +8,9 @@
 - создавать роли с опасными правами и выдавать роли с такими правами;
 - трогать самих ботов государства и владельца сервера;
 - выполнять больше N разрушительных действий за одно исполнение.
+
+Проверяется весь план до начала исполнения (check_plan) и каждое действие ещё раз перед выполнением
+(check — ссылки по имени к этому моменту уже разрешены в ID).
 """
 from __future__ import annotations
 
@@ -17,14 +20,14 @@ from typing import Any
 import discord  # type: ignore[reportMissingImports]
 
 from src.core.runtime import is_own_bot
-from src.core.tools import Tool
 
 logger = logging.getLogger("basuni.council.guard")
 
 DESTRUCTIVE_TOOLS = {"ban_member", "kick_member", "delete_channel", "delete_role", "purge_channel_messages", "delete_message"}
 CHANNEL_TOOLS = {"delete_channel", "edit_channel", "purge_channel_messages", "set_channel_permission", "delete_message"}
 ROLE_EDIT_TOOLS = {"delete_role", "edit_role"}
-MEMBER_TOOLS = {"kick_member", "ban_member", "timeout_member", "remove_role_from_member", "add_role_to_member", "set_member_nick"}
+MEMBER_TOOLS = {"kick_member", "ban_member", "timeout_member", "remove_role_from_member", "add_role_to_member", "set_member_nick",
+                "remove_all_roles", "move_member_voice"}
 
 
 class ExecutionGuard:
@@ -57,7 +60,7 @@ class ExecutionGuard:
     def _dangerous_perms(self, permissions: Any) -> list[str]:
         return [p for p in self.forbidden_perms if getattr(permissions, p, False)]
 
-    def check(self, tool_name: str, kwargs: dict[str, Any]) -> str | None:
+    def check(self, tool_name: str, kwargs: dict[str, Any], *, count_limit: bool = True) -> str | None:
         """None — можно выполнять; иначе причина блокировки."""
         guild = self.bot.get_guild(self.guild_id)
         try:
@@ -84,30 +87,28 @@ class ExecutionGuard:
                 if bad:
                     return f"роль «{role.name}» даёт опасные права ({', '.join(bad)}) — выдавать её исполнением нельзя"
         except (TypeError, ValueError):
-            return None  # некорректные аргументы — пусть сам инструмент вернёт ошибку
-        if tool_name in DESTRUCTIVE_TOOLS and self.destructive_done >= self.max_destructive:
+            return None  # ссылка по имени на ещё не созданный объект — проверим перед выполнением
+        if count_limit and tool_name in DESTRUCTIVE_TOOLS and self.destructive_done >= self.max_destructive:
             return f"превышен лимит разрушительных действий за одно исполнение ({self.max_destructive})"
         return None
 
-    def wrap(self, tools: list[Tool]) -> list[Tool]:
-        """Обернуть инструменты проверкой. Заблокированный вызов возвращает модели причину."""
-        wrapped = []
-        for tool in tools:
-            if tool.name not in CHANNEL_TOOLS | ROLE_EDIT_TOOLS | MEMBER_TOOLS | DESTRUCTIVE_TOOLS | {"create_role"}:
-                wrapped.append(tool)
-                continue
-            wrapped.append(Tool(tool.name, tool.description, tool.parameters, self._guarded(tool)))
-        return wrapped
+    def check_plan(self, steps: list[tuple[str, dict[str, Any]]]) -> list[str | None]:
+        """Проверка всего плана заранее: причина блокировки для каждого шага (None — шаг допустим)."""
+        reasons: list[str | None] = []
+        destructive = 0
+        for name, args in steps:
+            reason = self.check(name, args, count_limit=False)
+            if reason is None and name in DESTRUCTIVE_TOOLS:
+                destructive += 1
+                if destructive > self.max_destructive:
+                    reason = f"превышен лимит разрушительных действий за одно исполнение ({self.max_destructive})"
+            reasons.append(reason)
+        return reasons
 
-    def _guarded(self, tool: Tool):
-        async def run(**kwargs: Any) -> str:
-            reason = self.check(tool.name, kwargs)
-            if reason:
-                self.blocked.append(f"{tool.name}: {reason}")
-                logger.warning("Совет: ЗАБЛОКИРОВАНО %s(%s) — %s", tool.name, kwargs, reason)
-                return f"ЗАБЛОКИРОВАНО защитой: {reason}. Не повторяй это действие; упомяни блокировку в отчёте."
-            result = await tool.execute(**kwargs)
-            if tool.name in DESTRUCTIVE_TOOLS and not str(result).lower().startswith("ошибка"):
-                self.destructive_done += 1
-            return result
-        return run
+    def record(self, name: str, ok: bool) -> None:
+        if ok and name in DESTRUCTIVE_TOOLS:
+            self.destructive_done += 1
+
+    def block(self, name: str, args: dict[str, Any], reason: str) -> None:
+        self.blocked.append(f"{name}: {reason}")
+        logger.warning("Совет: ЗАБЛОКИРОВАНО %s(%s) — %s", name, args, reason)

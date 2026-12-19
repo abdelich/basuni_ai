@@ -25,15 +25,25 @@ LAW_HINT = (
 )
 
 
-def _fit_sections(sections: list[tuple[str, str]], max_chars: int) -> list[str]:
-    """Уложить разделы в бюджет: каждый получает долю пропорционально размеру (минимум 1500 символов)."""
-    total = sum(len(body) for _, body in sections)
-    if total <= max_chars or not sections:
-        return [f"{head}\n{body}" for head, body in sections]
+def _fit_sections(sections: list[tuple], max_chars: int) -> list[str]:
+    """
+    Уложить разделы в бюджет: каждый получает долю пропорционально размеру (минимум 1500 символов).
+    Раздел — (заголовок, текст) или (заголовок, текст, keep_tail): для прецедентов сохраняются самые новые
+    (конец канала), для закона — начало.
+    """
+    norm = [(s[0], s[1], bool(s[2]) if len(s) > 2 else False) for s in sections]
+    total = sum(len(body) for _, body, _ in norm)
+    if total <= max_chars or not norm:
+        return [f"{head}\n{body}" for head, body, _ in norm]
     out = []
-    for head, body in sections:
+    for head, body, keep_tail in norm:
         share = max(1500, int(max_chars * len(body) / total))
-        text = body if len(body) <= share else body[:share].rstrip() + "\n[... раздел обрезан по лимиту ...]"
+        if len(body) <= share:
+            text = body
+        elif keep_tail:
+            text = "[... более ранние записи опущены по лимиту ...]\n" + body[-share:].lstrip()
+        else:
+            text = body[:share].rstrip() + "\n[... раздел обрезан по лимиту ...]"
         out.append(f"{head}\n{text}")
     return out
 
@@ -105,7 +115,8 @@ class LawCache:
         for label, cid, name in self._channels_to_read(bot, guild_id, config):
             body = await read_channel_as_document(bot, cid, settings.law_messages_per_channel)
             head = f"=== {label} — #{name} (id: {cid}) ==="
-            sections.append((head, body if body else "[канал пуст или недоступен]"))
+            keep_tail = cid == (config.channels() or {}).get("law_judicial_precedents")
+            sections.append((head, body if body else "[канал пуст или недоступен]", keep_tail))
         if not sections:
             return LAW_HINT + "Каналы закона не найдены. Проверь law_channels и reference_category_name в конфиге."
         return LAW_HINT + "\n\n".join(_fit_sections(sections, settings.law_max_chars))

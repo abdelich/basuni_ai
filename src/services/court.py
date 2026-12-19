@@ -1,29 +1,31 @@
 """
-Суд: голоса судей (людей и ИИ), подсчёт, фиксация решения, возврат дела старейшинам.
+Суд: голоса судей, подсчёт, решение. Только БД, без Discord.
 
-Решение суда фиксируется атомарно (UPDATE ... WHERE court_decided_at IS NULL), поэтому если два бота
-одновременно увидят решающий голос, исполнит последствия только один.
+Решение принимают judges_required судей единогласно. Если срок истёк, а голосов не хватает,
+недостающий голос подаёт старейшина (source="elder"), и решение считается по всем поданным голосам
+по тем же правилам: все «за» — одобрено, все «против» — отклонено, разошлись — дело к старейшинам.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, select
 
 from src.core.db import get_db, utcnow
 from src.core.models import ElderCase, ElderCaseCourtVote
+from src.services import cases as case_svc
 
 APPROVED = "approved"
 REJECTED = "rejected"
 SPLIT = "split"
 
+HUMAN = "human"
+AI = "ai"
+ELDER = "elder"
+
 
 def tally_outcome(yes: int, no: int, required: int) -> str | None:
-    """
-    Решение суда по голосам. По конституции решение принимают двое судей (required=2):
-    все «за» → одобрено, все «против» → отклонено, мнения разошлись → split (дело возвращается старейшинам).
-    Пока голосов меньше required — решения нет.
-    """
+    """Пока голосов меньше required — решения нет; иначе все «за» / все «против» / разошлись."""
     if yes + no < max(1, required):
         return None
     if no == 0:
@@ -44,12 +46,22 @@ class Tally:
     def judge_ids(self) -> set[int]:
         return {v.judge_id for v in self.votes}
 
+    @property
+    def elder_voted(self) -> bool:
+        return any(v.source == ELDER for v in self.votes)
+
+    @property
+    def judge_votes(self) -> int:
+        return sum(1 for v in self.votes if v.source != ELDER)
+
+
+async def _case(case_id: int) -> ElderCase | None:
+    return await case_svc.get_case_by_id(case_id)
+
 
 async def is_case_pending(case_id: int) -> bool:
-    async with get_db() as session:
-        case = (await session.execute(select(ElderCase).where(ElderCase.id == case_id))).scalars().first()
-    return bool(case and case.status == "open" and case.sent_to_court_at and not case.court_decided_at
-                and not case.returned_to_elder_at)
+    case = await _case(case_id)
+    return bool(case and case.stage == case_svc.IN_COURT)
 
 
 async def record_vote(
@@ -59,13 +71,19 @@ async def record_vote(
     vote: str,
     *,
     message_id: int | None = None,
-    source: str = "human",
+    source: str = HUMAN,
     reasoning: str | None = None,
 ) -> bool:
-    """Записать (или заменить) голос судьи. False — дело уже не в суде или голос некорректен."""
+    """
+    Записать (или заменить) голос. False — дело не в суде, голос некорректен или срок истёк
+    (после срока голос принимается только от старейшины).
+    """
     if vote not in ("yes", "no"):
         return False
-    if not await is_case_pending(case_id):
+    case = await _case(case_id)
+    if case is None or case.stage != case_svc.IN_COURT:
+        return False
+    if source != ELDER and case_svc.is_deadline_passed(case):
         return False
     now = utcnow()
     async with get_db() as session:
@@ -73,16 +91,16 @@ async def record_vote(
             select(ElderCaseCourtVote).where(ElderCaseCourtVote.case_id == case_id, ElderCaseCourtVote.judge_id == judge_id)
         )).scalars().first()
         if existing:
-            existing.vote = vote
-            existing.message_id = message_id
-            existing.voted_at = now
-            existing.source = source
-            existing.reasoning = reasoning
+            existing.vote, existing.message_id, existing.voted_at = vote, message_id, now
+            existing.source, existing.reasoning = source, reasoning
         else:
             session.add(ElderCaseCourtVote(
                 case_id=case_id, guild_id=guild_id, judge_id=judge_id, vote=vote,
                 message_id=message_id, voted_at=now, source=source, reasoning=reasoning,
             ))
+    await case_svc.add_event(case, "vote", actor_id=judge_id,
+                             actor_kind={HUMAN: "judge", AI: "ai_judge", ELDER: "elder"}.get(source, source),
+                             details={"vote": vote})
     return True
 
 
@@ -101,53 +119,51 @@ async def has_voted(case_id: int, judge_id: int) -> bool:
 
 
 async def tally(case_id: int, required: int) -> Tally:
+    """
+    Подсчёт. Если старейшина уже проголосовал (срок истёк), решение — по всем поданным голосам.
+    """
     votes = await get_votes(case_id)
     yes = sum(1 for v in votes if v.vote == "yes")
     no = sum(1 for v in votes if v.vote == "no")
-    return Tally(yes=yes, no=no, votes=votes, outcome=tally_outcome(yes, no, required))
+    t = Tally(yes=yes, no=no, votes=votes)
+    effective_required = len(votes) if t.elder_voted else required
+    t.outcome = tally_outcome(yes, no, effective_required)
+    return t
 
 
-async def finalize(case_id: int, outcome: str) -> bool:
-    """Зафиксировать решение суда. True — именно этот вызов зафиксировал (остальные получат False)."""
+async def finalize(case_id: int, outcome: str, *, summary: str | None = None) -> bool:
+    """Зафиксировать решение суда (атомарно). split — дело уходит к старейшинам (стадия returned)."""
     now = utcnow()
-    values: dict = {"court_decided_at": now, "court_result": outcome}
+    details = {"outcome": outcome, "votes": summary}
+    if outcome == APPROVED:
+        return await case_svc.transition(case_id, case_svc.COURT_APPROVED, event="court_decision", details=details,
+                                         court_decided_at=now, court_result=APPROVED)
     if outcome == REJECTED:
-        values["status"] = "closed"
-    async with get_db() as session:
-        res = await session.execute(
-            update(ElderCase).where(ElderCase.id == case_id, ElderCase.court_decided_at.is_(None)).values(**values)
-        )
-        return (res.rowcount or 0) == 1
-
-
-async def return_to_elder(case_id: int, reason: str, *, deadline_expired: bool = False) -> bool:
-    """Вернуть дело старейшинам (судьи разошлись / срок истёк). True — если вернул именно этот вызов."""
-    now = utcnow()
-    values: dict = {"returned_to_elder_at": now, "returned_to_elder_reason": reason}
-    if deadline_expired:
-        values.update(court_deadline_expired_at=now, deadline_escalation_at=now)
-    async with get_db() as session:
-        res = await session.execute(
-            update(ElderCase).where(ElderCase.id == case_id, ElderCase.returned_to_elder_at.is_(None)).values(**values)
-        )
-        return (res.rowcount or 0) == 1
+        return await case_svc.transition(case_id, case_svc.COURT_REJECTED, event="court_decision", details=details,
+                                         court_decided_at=now, court_result=REJECTED)
+    reason = f"Судьи разошлись во мнениях ({summary})." if summary else "Судьи разошлись во мнениях."
+    return await case_svc.transition(case_id, case_svc.RETURNED, event="court_split", details=details,
+                                     court_decided_at=now, court_result=SPLIT,
+                                     returned_to_elder_at=now, returned_to_elder_reason=reason)
 
 
 async def reset_for_retrial(case_id: int) -> None:
-    """Дело возвращено в суд повторно: голоса и решение сбрасываются, срок начнётся заново при отправке."""
+    """Повторное рассмотрение: голоса и прежнее решение суда сбрасываются; стадию меняет отправка в суд."""
     async with get_db() as session:
         await session.execute(delete(ElderCaseCourtVote).where(ElderCaseCourtVote.case_id == case_id))
         case = (await session.execute(select(ElderCase).where(ElderCase.id == case_id))).scalars().first()
         if case is None:
             return
+        case.returned_to_court_count = (case.returned_to_court_count or 0) + 1
         case.court_decided_at = None
         case.court_result = None
         case.court_deadline_expired_at = None
         case.deadline_escalation_at = None
         case.returned_to_elder_at = None
         case.returned_to_elder_reason = None
-        # Решение «вернуть в суд» уже опубликовано; счётчик returned_to_court_count помнит, что возврат был
         case.returned_decision = None
         case.returned_decided_at = None
+        case.returned_reasoning = None
+        case.court_message_id = None
         case.last_reminder_at = None
-        case.returned_to_court_count = (case.returned_to_court_count or 0) + 1
+        case.sent_to_council_at = None

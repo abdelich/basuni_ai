@@ -1,9 +1,9 @@
 """
 Инструменты агента «Старейшина».
 
-Решения — атомарные инструменты: модель вызывает ОДИН инструмент, а код выполняет все последствия
-(создать дело, опубликовать решение, отправить в суд, запустить срок). Раньше модель должна была
-сама вызвать 4 инструмента в правильном порядке, и пропуск шага латался угадыванием по тексту ответа.
+Решения — атомарные инструменты: модель вызывает ОДИН инструмент, а канцелярия (src/office) выполняет
+все последствия (создать дело, опубликовать решение, отправить в суд, запустить срок).
+Голос вместо отсутствующего судьи/члена совета и решение по апелляции — в decisions.py.
 """
 from __future__ import annotations
 
@@ -25,7 +25,8 @@ from src.core.discord_guild import (
 from src.core.messaging import send_to_channel_id
 from src.core.models import ElderCourtLog
 from src.core.tools import Tool, build_parameters
-from src.roles.elder.logic import PETITION_TYPES, ReturnedDecision, rejection_reason_problem
+from src.services import appeals as appeals_svc
+from src.services.rules import PETITION_TYPES, ReturnedDecision, rejection_reason_problem
 from src.services import cases as case_svc
 from src.services import court as court_svc
 
@@ -44,10 +45,11 @@ def now_line() -> str:
 
 def make_elder_tools(ctx: AgentContext, *, mode: str = "inbox") -> list[Tool]:
     """
-    mode: inbox — обращение гражданина (решения по заявке + справка);
+    mode: inbox — обращение гражданина (решения по заявке, апелляция + справка);
           returned — решение по возвращённому делу (только decide_returned_case + справка).
     """
     bot: "ElderBot" = ctx.bot
+    office = bot.office
     gid = ctx.guild_id
     state: dict[str, Any] = ctx.extra.setdefault("state", {})
 
@@ -57,7 +59,11 @@ def make_elder_tools(ctx: AgentContext, *, mode: str = "inbox") -> list[Tool]:
         if case is None:
             return f"Дело №{case_number} не найдено."
         votes = await court_svc.get_votes(case.id)
-        return json.dumps(case_svc.case_summary(case, votes), ensure_ascii=False)
+        summary = case_svc.case_summary(case, votes, events=await case_svc.history(case.id))
+        appeal = await appeals_svc.appeal_for_case(case.id)
+        if appeal is not None:
+            summary["appeal"] = {"grounds": appeal.grounds[:500], "decision": appeal.decision, "reasoning": appeal.reasoning}
+        return json.dumps(summary, ensure_ascii=False)
 
     async def list_cases(status: str = "open") -> str:
         st = None if status in ("all", "все", "") else status
@@ -84,7 +90,7 @@ def make_elder_tools(ctx: AgentContext, *, mode: str = "inbox") -> list[Tool]:
     async def list_cases_awaiting_elder() -> str:
         rows = await case_svc.cases_awaiting_elder(gid)
         if not rows:
-            return "Дел, ожидающих решения старейшин, нет. (Дела попадают сюда, только если суд не уложился в срок или судьи разошлись.)"
+            return "Дел, ожидающих решения старейшин, нет. (Дела попадают сюда, только если судьи разошлись.)"
         return "\n".join(
             f"№{case_svc.case_number(c)} — {case_svc.type_label(c.case_type)} — причина возврата: {c.returned_to_elder_reason} — "
             f"возвращалось в суд: {c.returned_to_court_count or 0} раз"
@@ -161,11 +167,11 @@ def make_elder_tools(ctx: AgentContext, *, mode: str = "inbox") -> list[Tool]:
         n = case_svc.case_number(case)
         state["petition_done"] = f"принято, дело №{n}"
         ctx.extra["current_case_id"] = case.id
-        await bot.court.post_decision(
+        await office.post_elder_decision(
             f"**По делу №{n}** ({case_svc.type_label(case_type)}, обратился <@{author_id}>): "
             f"принято решение — **одобрено, передано в суд**.\nПо причине: {reasoning}"
         )
-        sent = await bot.court.send_to_court(case)
+        sent = await office.court.send_to_court(case, actor_id=bot.user.id if bot.user else None)
         if not sent:
             return f"Дело №{n} создано и решение опубликовано, НО канал суда не найден — в суд не отправлено. Сообщи об этом гражданину."
         return (f"Готово: дело №{n} создано, решение опубликовано в канале решений, дело передано в суд "
@@ -182,7 +188,7 @@ def make_elder_tools(ctx: AgentContext, *, mode: str = "inbox") -> list[Tool]:
             return problem
         author_id = ctx.extra.get("author_id")
         state["petition_done"] = "отклонено"
-        await bot.court.post_decision(
+        await office.post_elder_decision(
             f"**По обращению** <@{author_id}>: принято решение — **отклонено**.\nПо причине: {reasoning.strip()}"
         )
         return "Отказ опубликован в канале решений. Ответь гражданину: «Отклонено» и причину по закону."
@@ -192,7 +198,20 @@ def make_elder_tools(ctx: AgentContext, *, mode: str = "inbox") -> list[Tool]:
         case = await case_svc.get_case_by_number(gid, case_number)
         if case is None:
             return f"Дело №{case_number} не найдено."
-        return await bot.court.apply_returned_decision(case, decision, reasoning)
+        return await office.court.apply_returned_decision(case, decision, reasoning, actor_id=bot.user.id if bot.user else None)
+
+    # ---------- Апелляция ----------
+    async def file_appeal(case_number: str, grounds: str) -> str:
+        if ctx.extra.get("mode") != "inbox":
+            return "Апелляцию подаёт гражданин в канале старейшин."
+        if state.get("appeal_done"):
+            return f"Апелляция по этому сообщению уже обработана ({state['appeal_done']})."
+        author_id = ctx.extra.get("author_id")
+        if not ctx.extra.get("author_has_pmj"):
+            return "Апелляцию вправе подать только гражданин с ПМЖ. Сообщи об этом гражданину."
+        result = await office.appeals.file(gid, case_number, int(author_id), grounds)
+        state["appeal_done"] = result[:80]
+        return result
 
     # ---------- Сообщения ----------
     allowed_channels = set(bot.config.channel_ids_for_keys(bot.config.role_config(bot.role_key).get("may_notify_channel_keys") or []))
@@ -205,21 +224,16 @@ def make_elder_tools(ctx: AgentContext, *, mode: str = "inbox") -> list[Tool]:
         sent = await send_to_channel_id(bot, cid, content)
         return "Сообщение отправлено." if sent else "Не удалось отправить (канал не найден)."
 
-    async def publish_judicial_precedent(content: str) -> str:
-        cid = bot.config.channels().get("law_judicial_precedents")
-        sent = await send_to_channel_id(bot, cid, content)
-        return "Прецедент опубликован." if sent else "Канал судебных прецедентов не найден."
-
     # ---------- Список инструментов ----------
     info_tools = [
-        Tool("get_case", "Дело по номеру №N: суть, где сейчас, срок суда, голоса судей, решения старейшин. "
+        Tool("get_case", "Дело по номеру №N: суть, где сейчас, срок суда, голоса судей, решения старейшин, апелляция, история. "
              "Единственный источник правды о деле — не выдумывай.",
              build_parameters({"case_number": ("string", "Номер дела (N из «дело №N»)")}), get_case),
         Tool("list_cases", "Список дел: open (открытые), closed (закрытые) или all.",
              build_parameters({"status": ("string", "open | closed | all", ["open", "closed", "all"])}, required=[]), list_cases),
         Tool("list_cases_in_court", "Дела, которые сейчас рассматривает суд (со сроками и числом голосов).",
              build_parameters({}, required=[]), list_cases_in_court),
-        Tool("list_cases_awaiting_elder", "Дела, возвращённые старейшинам (срок суда истёк или судьи разошлись) и ждущие их решения.",
+        Tool("list_cases_awaiting_elder", "Дела, возвращённые старейшинам (судьи разошлись) и ждущие их решения.",
              build_parameters({}, required=[]), list_cases_awaiting_elder),
         Tool("get_roles_and_members", "Все роли сервера с участниками (кто судья, кто в совете и т.д.).",
              build_parameters({}, required=[]), get_roles_and_members),
@@ -261,10 +275,16 @@ def make_elder_tools(ctx: AgentContext, *, mode: str = "inbox") -> list[Tool]:
              "ОТКЛОНИТЬ заявку. Только по формальному основанию со ссылкой на статью закона (дубликат, нет ПМЖ, нарушение процедуры). "
              "Отказ по содержанию или морали не допускается. Публикует отказ в канале решений; дело не создаётся.",
              build_parameters({"reasoning": ("string", "Формальное основание со ссылкой на статью")}), reject_petition),
+        Tool("file_appeal",
+             "ЗАРЕГИСТРИРОВАТЬ АПЕЛЛЯЦИЮ гражданина на решение суда по делу №N (нарушение процедуры: срок, кворум, "
+             "конфликт интересов, голосовал не судья). Допустимость (ПМЖ, срок подачи, одна апелляция на дело, решение суда есть) "
+             "проверит код. Решение по апелляции старейшины вынесут отдельно после проверки фактов процедуры.",
+             build_parameters({
+                 "case_number": ("string", "Номер дела"),
+                 "grounds": ("string", "Доводы гражданина: какое нарушение процедуры суда он видит (его словами)"),
+             }), file_appeal),
         Tool("send_message", "Отправить сообщение в служебный канал (только из разрешённых старейшине).",
              build_parameters({"channel_id": ("integer", "ID канала"), "content": ("string", "Текст")}), send_message),
-        Tool("publish_judicial_precedent", "Опубликовать текст в канал судебных прецедентов.",
-             build_parameters({"content": ("string", "Текст прецедента")}), publish_judicial_precedent),
         Tool("mark_court_log_legitimacy", "Пометить запись журнала надзора: approved или rejected.",
              build_parameters({"log_id": ("string", "id записи"), "legitimacy": ("string", "approved | rejected", ["approved", "rejected"])}),
              mark_court_log_legitimacy),

@@ -177,10 +177,14 @@ class Agent:
             logger.exception("[%s] Ошибка выполнения инструмента %s", self.name, name)
             return args, f"Ошибка: {e!r}"
 
-    async def run(self, messages: list[Message], *, force_tool: str | None = None) -> AgentResult:
+    async def run(self, messages: list[Message], *, force_tool: str | None = None,
+                  finish_tool: str | None = None) -> AgentResult:
         """
-        Запуск агента. force_tool — заставить модель вызвать этот инструмент в первом раунде
-        (структурированное решение); после его выполнения агент завершается.
+        Запуск агента.
+        force_tool  — модель обязана вызвать этот инструмент в первом раунде (структурированное решение);
+                      после его выполнения агент завершается.
+        finish_tool — модель может сначала вызвать справочные инструменты, но в последнем раунде обязана
+                      вызвать finish_tool; после его выполнения агент завершается.
         """
         result = AgentResult(reply="")
         if not self.api_key and self._client is None:
@@ -191,12 +195,15 @@ class Agent:
         openai_tools = [t.to_openai_function() for t in self.tools]
         api_messages = self._api_messages(messages)
 
+        must_finish = False
         for round_ in range(1, self.max_tool_rounds + 1):
             kwargs: dict[str, Any] = {"model": self.model, "messages": api_messages}
             if openai_tools:
                 kwargs["tools"] = openai_tools
                 if force_tool and round_ == 1:
                     kwargs["tool_choice"] = {"type": "function", "function": {"name": force_tool}}
+                elif finish_tool and (must_finish or round_ == self.max_tool_rounds):
+                    kwargs["tool_choice"] = {"type": "function", "function": {"name": finish_tool}}
                 else:
                     kwargs["tool_choice"] = "auto"
             if self.temperature is not None:
@@ -213,6 +220,12 @@ class Agent:
                 return result
             msg = choice.message
             tool_calls = getattr(msg, "tool_calls", None) or []
+            if not tool_calls and finish_tool and round_ < self.max_tool_rounds:
+                # Модель ответила текстом, не вызвав финальный инструмент — следующим раундом вызов обязателен
+                api_messages.append({"role": "assistant", "content": msg.content or ""})
+                api_messages.append({"role": "user", "content": f"Заверши работу вызовом {finish_tool}."})
+                must_finish = True
+                continue
             if not tool_calls:
                 result.reply = (msg.content or "").strip()
                 self._log_done(result)
@@ -234,7 +247,7 @@ class Agent:
                 names_this_round.append(name)
                 api_messages.append({"role": "tool", "tool_call_id": tc.id, "content": output})
             logger.info("[%s] Раунд %d — вызовы: %s", self.name, round_, names_this_round)
-            if force_tool and force_tool in names_this_round:
+            if (force_tool and force_tool in names_this_round) or (finish_tool and finish_tool in names_this_round):
                 result.reply = (msg.content or "").strip()
                 self._log_done(result)
                 return result
