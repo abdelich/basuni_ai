@@ -1,5 +1,6 @@
 """
-Модели БД. У каждого бота — своя локальная таблица; общие сущности (если понадобятся) — в отдельных таблицах.
+Модели БД. Новые колонки добавляются в существующие таблицы автоматически при старте (см. db.async_init_db),
+поэтому новые поля делаем nullable или с server_default.
 """
 from sqlalchemy import BigInteger, Boolean, Column, DateTime, Integer, String, Text, UniqueConstraint
 from sqlalchemy.sql import func
@@ -7,16 +8,16 @@ from sqlalchemy.sql import func
 from .db import Base
 
 
-# --- Старейшина: локальная таблица дел ---
+# --- Старейшина: дела ---
 
 class ElderCase(Base):
-    """Дела старейшин: апелляции, запросы референдума, дела не установленные судом."""
+    """Дело старейшин: референдум, гражданская инициатива, законопроект, апелляция, «не установлено судом»."""
     __tablename__ = "elder_cases"
 
     id = Column(Integer, primary_key=True, autoincrement=True)
-    guild_case_number = Column(Integer, nullable=True)  # порядковый номер в гильдии (1, 2, 3…) для отображения «дело №N»; id — для БД/API
+    guild_case_number = Column(Integer, nullable=True)  # «дело №N» для людей; id — внутренний
     guild_id = Column(BigInteger, nullable=False, index=True)
-    case_type = Column(String(64), nullable=False)  # referendum_request, civil_initiative, bill, appeal_procedure, not_established_by_court
+    case_type = Column(String(64), nullable=False)
     status = Column(String(64), nullable=False, default="open")  # open, closed
 
     author_id = Column(BigInteger, nullable=False, index=True)
@@ -24,52 +25,62 @@ class ElderCase(Base):
     thread_id = Column(BigInteger, nullable=True)
     initial_content = Column(Text, nullable=True)
 
-    meta = Column(Text, nullable=True)  # JSON: сроки, кворум, ссылка на судебное дело и т.д.
+    meta = Column(Text, nullable=True)  # JSON
 
     created_at = Column(DateTime, server_default=func.now())
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
 
+    # Первое решение старейшины по обращению (referendum_approved — передано в суд)
     elder_decided_at = Column(DateTime, nullable=True)
-    elder_decision = Column(String(64), nullable=True)  # confirm_process, send_to_council, return_to_court
+    elder_decision = Column(String(64), nullable=True)
     elder_reasoning = Column(Text, nullable=True)
-    elder_already_decided = Column(Boolean, nullable=False, default=False)  # запрет повторного вмешательства
+    elder_already_decided = Column(Boolean, nullable=False, default=False)
 
-    # Отсчёт срока для суда: когда дело передано в суд и до когда суд должен принять решение (по закону)
-    sent_to_court_at = Column(DateTime, nullable=True)  # когда старейшина уведомил суд (начало отсчёта)
-    sent_to_court_content = Column(Text, nullable=True)  # текст обращения, который старейшина отправил в суд (для сопоставления с сообщениями судей и решений)
-    court_deadline_hours = Column(Integer, nullable=True)  # срок по закону (часов) на решение суда; при дробных часах (напр. 0.25) хранится в court_deadline_minutes
-    court_deadline_minutes = Column(Integer, nullable=True)  # срок в минутах (напр. 15 для 0.25 ч); приоритет над court_deadline_hours если задан
-    court_deadline_expired_at = Column(DateTime, nullable=True)  # когда зафиксировано, что срок суда истёк (старейшина/бот смотрит в БД)
-    deadline_escalation_at = Column(DateTime, nullable=True)  # когда старейшина отреагировал на истечение срока (наблюдение)
+    # Суд: отправка, срок, сообщение в канале суда (ответы на него = голоса по этому делу)
+    sent_to_court_at = Column(DateTime, nullable=True)
+    sent_to_court_content = Column(Text, nullable=True)
+    court_message_id = Column(BigInteger, nullable=True)
+    court_deadline_hours = Column(Integer, nullable=True)  # устаревшее; новые дела используют minutes
+    court_deadline_minutes = Column(Integer, nullable=True)
+    court_deadline_expired_at = Column(DateTime, nullable=True)
+    deadline_escalation_at = Column(DateTime, nullable=True)
+    last_reminder_at = Column(DateTime, nullable=True)
 
-    # Решение суда (двое судей согласны)
+    # Решение суда
     court_decided_at = Column(DateTime, nullable=True)
-    court_result = Column(String(32), nullable=True)  # approved | rejected
+    court_result = Column(String(32), nullable=True)  # approved | rejected | split
 
-    # Дело возвращено старейшине (разногласие судей, срок истёк, нарушение)
+    # Дело возвращено старейшине (срок истёк / судьи разошлись) и его решение по возвращённому делу
     returned_to_elder_at = Column(DateTime, nullable=True)
     returned_to_elder_reason = Column(Text, nullable=True)
+    returned_decision = Column(String(32), nullable=True)  # send_to_council | return_to_court | confirm_process
+    returned_decided_at = Column(DateTime, nullable=True)
+    returned_reasoning = Column(Text, nullable=True)
+    returned_to_court_count = Column(Integer, nullable=True, server_default="0")
+
+    # Передача в совет
+    sent_to_council_at = Column(DateTime, nullable=True)
 
 
 class ElderCaseCourtVote(Base):
-    """Голоса судей по делу: один голос на судью на дело. Источник правды для ответов «кто проголосовал»."""
+    """Голос судьи по делу: один голос на судью на дело (повторный голос заменяет прежний до решения суда)."""
     __tablename__ = "elder_case_court_votes"
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     case_id = Column(Integer, nullable=False, index=True)  # ElderCase.id
     guild_id = Column(BigInteger, nullable=False, index=True)
-    judge_id = Column(BigInteger, nullable=False, index=True)  # Discord user id судьи
+    judge_id = Column(BigInteger, nullable=False, index=True)  # Discord user id судьи (человек или ИИ-судья)
     vote = Column(String(16), nullable=False)  # yes | no
     message_id = Column(BigInteger, nullable=True)
     voted_at = Column(DateTime, nullable=True)
+    source = Column(String(16), nullable=True)  # human | ai
+    reasoning = Column(Text, nullable=True)
 
     __table_args__ = (UniqueConstraint("case_id", "judge_id", name="uq_elder_case_judge"),)
 
 
-# --- Отчёт старейшины: события в судейских/надзорных каналах ---
-
 class ElderCourtLog(Base):
-    """Журнал событий в каналах надзора (суд, совет, решения суда, судебные прецеденты и т.д.) для отчёта старейшины."""
+    """Журнал надзора старейшины: события в каналах суда/совета и их легитимность."""
     __tablename__ = "elder_court_log"
 
     id = Column(Integer, primary_key=True, autoincrement=True)
@@ -77,19 +88,18 @@ class ElderCourtLog(Base):
     channel_id = Column(BigInteger, nullable=False, index=True)
     message_id = Column(BigInteger, nullable=True)
     author_id = Column(BigInteger, nullable=True)
-    event_type = Column(String(64), nullable=False)  # judge_vote_yes, judge_vote_no, council_decision, interrupt, ...
-    summary = Column(Text, nullable=True)  # краткое описание для отчёта
-    meta = Column(Text, nullable=True)  # JSON: число судей, результат голосования и т.д.
-    # Легитимность действия: одобрено старейшиной (approved), отклонено (rejected) или ещё не оценено (NULL)
-    legitimacy = Column(String(16), nullable=True)  # approved | rejected
-    legitimacy_at = Column(DateTime, nullable=True)  # когда старейшина проставил легитимность
+    event_type = Column(String(64), nullable=False)
+    summary = Column(Text, nullable=True)
+    meta = Column(Text, nullable=True)
+    legitimacy = Column(String(16), nullable=True)  # approved | rejected | NULL
+    legitimacy_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, server_default=func.now())
 
 
 # --- Совет: дела и голоса ---
 
 class CouncilCase(Base):
-    """Дело совета: задача от старейшин или решение суда для исполнения."""
+    """Дело совета: поручение старейшин или решение суда для исполнения."""
     __tablename__ = "council_cases"
 
     id = Column(Integer, primary_key=True, autoincrement=True)
@@ -97,13 +107,14 @@ class CouncilCase(Base):
     source = Column(String(32), nullable=False)  # elder | court
     source_channel_id = Column(BigInteger, nullable=False, index=True)
     source_message_id = Column(BigInteger, nullable=False, index=True)
+    elder_case_id = Column(Integer, nullable=True)  # ElderCase.id, если дело пришло от старейшины
     content = Column(Text, nullable=True)
-    status = Column(String(32), nullable=False, default="open")  # open, voting_done, approved, rejected, executed
+    status = Column(String(32), nullable=False, default="open")  # open, approved, rejected, executed
     created_at = Column(DateTime, server_default=func.now())
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
-    result_at = Column(DateTime, nullable=True)  # когда подсчитаны голоса
-    result_announced_at = Column(DateTime, nullable=True)  # итог уже объявлён в канале (только один бот постит)
-    execution_at = Column(DateTime, nullable=True)  # когда исполнено (если approved)
+    result_at = Column(DateTime, nullable=True)
+    result_announced_at = Column(DateTime, nullable=True)
+    execution_at = Column(DateTime, nullable=True)
     nudge_1vote_sent_at = Column(DateTime, nullable=True)
     nudge_2votes_sent_at = Column(DateTime, nullable=True)
 
@@ -111,11 +122,11 @@ class CouncilCase(Base):
 
 
 class CouncilVote(Base):
-    """Голос члена совета по делу: только За или Против."""
+    """Голос члена совета: только За или Против."""
     __tablename__ = "council_votes"
 
     id = Column(Integer, primary_key=True, autoincrement=True)
-    case_id = Column(Integer, nullable=False, index=True)  # CouncilCase.id
+    case_id = Column(Integer, nullable=False, index=True)
     guild_id = Column(BigInteger, nullable=False, index=True)
     member_index = Column(Integer, nullable=False)  # 1, 2 или 3
     vote = Column(String(16), nullable=False)  # yes | no
@@ -125,21 +136,21 @@ class CouncilVote(Base):
     __table_args__ = (UniqueConstraint("case_id", "member_index", name="uq_council_vote_member"),)
 
 
-# --- Память переписок агентов (общая для всех ролей по role_key) ---
+# --- Память переписок агентов ---
 
 class AgentConversationMessage(Base):
-    """Сообщения в переписке с агентом: контекст по каналу/треду, история для памяти."""
+    """Сообщение переписки с агентом. У ответов ассистента author_id = id того, кому отвечали."""
     __tablename__ = "agent_conversation_messages"
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     guild_id = Column(BigInteger, nullable=False, index=True)
-    role_key = Column(String(32), nullable=False, index=True)  # elder, council, ...
+    role_key = Column(String(32), nullable=False, index=True)
     channel_id = Column(BigInteger, nullable=False, index=True)
-    thread_id = Column(BigInteger, nullable=True, index=True)  # если в треде — id треда
-    case_id = Column(Integer, nullable=True, index=True)  # привязка к делу, если есть
+    thread_id = Column(BigInteger, nullable=True, index=True)
+    case_id = Column(Integer, nullable=True, index=True)
 
     discord_message_id = Column(BigInteger, nullable=True)
-    author_id = Column(BigInteger, nullable=True)
+    author_id = Column(BigInteger, nullable=True, index=True)
     author_display_name = Column(String(255), nullable=True)
 
     role = Column(String(16), nullable=False)  # user | assistant
@@ -147,10 +158,8 @@ class AgentConversationMessage(Base):
     created_at = Column(DateTime, server_default=func.now())
 
 
-# --- Ветки разговоров и контекст (память: о чём речь в каждой ветке и в каналах) ---
-
 class AgentConversationBranch(Base):
-    """Память по ветке разговора: канал/тред/автор — краткий контекст «о чём речь», текущее дело, время последней активности."""
+    """Память по ветке разговора: «о чём речь», текущее дело, последняя активность."""
     __tablename__ = "agent_conversation_branches"
 
     id = Column(Integer, primary_key=True, autoincrement=True)
@@ -158,9 +167,9 @@ class AgentConversationBranch(Base):
     role_key = Column(String(32), nullable=False, index=True)
     channel_id = Column(BigInteger, nullable=False, index=True)
     thread_id = Column(BigInteger, nullable=True, index=True)
-    author_id = Column(BigInteger, nullable=True, index=True)  # None = контекст всего канала/треда
+    author_id = Column(BigInteger, nullable=True, index=True)
 
-    summary = Column(Text, nullable=True)  # краткое «о чём эта ветка»
+    summary = Column(Text, nullable=True)
     current_case_id = Column(Integer, nullable=True)
     last_activity_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())

@@ -4,8 +4,6 @@
 from __future__ import annotations
 
 import logging
-from datetime import timedelta
-from typing import Any
 
 import discord  # type: ignore[reportMissingImports]
 from discord import Object, PermissionOverwrite  # type: ignore[reportMissingImports]
@@ -16,9 +14,9 @@ from src.core.agent_ctx import AgentContext
 from src.core.models import CouncilCase, CouncilVote
 from src.core.discord_guild import (
     get_channel_content_async,
-    get_law_block_async,
     get_guild_roles_and_members_json,
 )
+from src.roles.council.guard import ExecutionGuard
 
 logger = logging.getLogger("basuni.council.tools")
 
@@ -30,15 +28,9 @@ def make_council_tools(ctx: AgentContext, member_index: int, *, execution_mode: 
     execution_mode=True (исполнение): полный набор серверных инструментов.
     """
 
-    async def get_law(max_chars: int = 12000) -> str:
-        """Получить текст закона из двух каналов права (база и судебные прецеденты). Ориентируйся только на этот текст."""
-        return await get_law_block_async(
-            ctx.bot,
-            ctx.guild_id,
-            max_chars=max_chars,
-            reference_category_name=getattr(ctx.bot.config, "reference_category_name", None) or "право",
-            config=ctx.bot.config,
-        )
+    async def get_law(max_chars: int = 0) -> str:
+        """Текст закона (из кэша). Ориентируйся только на этот текст."""
+        return await ctx.bot.law_text(ctx.guild_id)
 
     async def get_council_inbox_recent(limit: int = 25) -> str:
         """Последние сообщения из канала совета (council_inbox) — поручения от старейшин."""
@@ -727,8 +719,8 @@ def make_council_tools(ctx: AgentContext, member_index: int, *, execution_mode: 
     tools.append(Tool(
         name="get_law",
         description="Получить текст закона из двух каналов права. Ориентируйся только на этот текст.",
-        parameters=build_parameters({"max_chars": ("integer", "Макс. символов (по умолчанию 12000)")}, required=[]),
-        execute=lambda max_chars=12000: get_law(max_chars),
+        parameters=build_parameters({}, required=[]),
+        execute=lambda **_: get_law(),
     ))
     tools.append(Tool(
         name="get_council_inbox_recent",
@@ -1057,4 +1049,8 @@ def make_council_tools(ctx: AgentContext, member_index: int, *, execution_mode: 
         execute=get_member_info,
     ))
 
+    if execution_mode:
+        guard = ExecutionGuard(ctx.bot, ctx.bot.config, ctx.guild_id)
+        ctx.extra["guard"] = guard
+        return guard.wrap(tools)
     return tools

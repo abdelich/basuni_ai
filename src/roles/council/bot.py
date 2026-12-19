@@ -1,6 +1,7 @@
 """
-Бот члена совета: мониторит council_inbox и court_decisions, по новому сообщению выносит позицию и голос (За/Против), публикует в council_deliberations.
-После трёх голосов случайный член оглашает решение; при одобрении — исполнение через агента.
+Бот члена совета: получает дела от старейшины (событие COUNCIL_CASE_REQUESTED), от живых старейшин в council_inbox
+и решения суда из court_decisions; выносит позицию и голос (За/Против) в council_deliberations.
+После трёх голосов решение оглашается; при одобрении — исполнение через агента-исполнителя под защитой ExecutionGuard.
 """
 from __future__ import annotations
 
@@ -11,7 +12,6 @@ from datetime import datetime, timezone
 from typing import Any
 
 from discord import Message  # type: ignore[reportMissingImports]
-from discord.ext import commands  # type: ignore[reportMissingImports]
 from sqlalchemy import select, update  # type: ignore[reportMissingImports]
 
 from sqlalchemy.exc import IntegrityError  # type: ignore[reportMissingImports]
@@ -19,8 +19,9 @@ from sqlalchemy.exc import IntegrityError  # type: ignore[reportMissingImports]
 from src.core.agent import Agent
 from src.core.agent_ctx import AgentContext
 from src.core.db import get_db
+from src.core.discord_guild import has_role, resolve_member
 from src.core.models import CouncilCase, CouncilVote
-from src.core.discord_guild import get_law_block_async
+from src.core.runtime import COUNCIL_CASE_REQUESTED, COUNCIL_VOTE_MISSING, bus
 from src.roles.base import RoleBot, RoleDeps
 from src.roles.council.tools import make_council_tools
 
@@ -80,19 +81,19 @@ class CouncilBot(RoleBot):
         "После исполнения ОБЯЗАТЕЛЬНО вызови post_council_outcome_to_deliberations и post_to_execution_blog."
     )
 
-    def _build_agent(self, ctx: AgentContext) -> Agent:
+    async def _build_agent(self, ctx: AgentContext) -> Agent:
         execution_mode = bool(ctx.extra.get("execution_case_id"))
         system_prompt = self._EXECUTOR_SYSTEM_PROMPT if execution_mode else self.load_system_prompt()
         tools = make_council_tools(ctx, ctx.extra.get("member_index", 1), execution_mode=execution_mode)
-        base_url = getattr(self.config, "openai_base_url", None)
-        return Agent(
-            system_prompt=system_prompt,
-            tools=tools,
-            api_key=self.deps.openai_api_key,
-            model=self.config.openai_model,
-            max_tool_rounds=12 if execution_mode else 8,
-            base_url=base_url,
+        return self.make_agent(
+            system_prompt,
+            tools,
+            context_blocks=[] if execution_mode else [await self.law_text(ctx.guild_id)],
+            max_tool_rounds=12 if execution_mode else 6,
             stop_after_tools={"post_to_execution_blog"} if execution_mode else None,
+            # сначала забрать роли, потом выдать
+            tool_priority=("remove_role_from_member", "add_role_to_member") if execution_mode else (),
+            name=f"{self.role_key}-exec" if execution_mode else self.role_key,
         )
 
     async def setup_hook(self) -> None:
@@ -107,7 +108,20 @@ class CouncilBot(RoleBot):
             self._court_decisions_channel_id,
             self._watch_channel_ids,
         )
+        bus.subscribe(COUNCIL_CASE_REQUESTED, self._on_case_requested)
+        bus.subscribe(COUNCIL_VOTE_MISSING, self._on_vote_missing)
         self.loop.create_task(self._resume_pending_votes())
+
+    async def _on_case_requested(self, guild_id: int, source_channel_id: int, source_message_id: int,
+                                 content: str, elder_case_id: int | None = None) -> None:
+        """Старейшина передал дело на исполнение (событие вместо разбора текста канала)."""
+        await self.wait_until_ready()
+        await self._start_case(guild_id, source_channel_id, source_message_id, content, "elder", elder_case_id=elder_case_id)
+
+    async def _on_vote_missing(self, guild_id: int, case_id: int, member_index: int) -> None:
+        if member_index == self._member_index:
+            await self.wait_until_ready()
+            await self._process_case_by_id(guild_id, case_id)
 
     async def _message_elder_verdict(self, message: Message) -> bool | None:
         """
@@ -173,56 +187,24 @@ class CouncilBot(RoleBot):
             logger.exception("Совет (член %s): ошибка восстановления незавершённых голосований: %s", self._member_index, e)
 
     async def _process_message_as_council_case(self, message: Message) -> None:
-        """Общая логика: создать/взять дело, если этот член ещё не голосовал — запустить агента, подсчитать голоса."""
-        guild = message.guild
-        if not guild:
+        """Сообщение-поручение в канале → дело совета."""
+        if not message.guild or not (message.content or "").strip():
             return
-        channel_id = message.channel.id
-        content = (message.content or "").strip()
-        if not content:
-            return
-        # Stagger: каждый член начинает с задержкой, чтобы не долбить API одновременно
+        source = "elder" if message.channel.id == self._inbox_channel_id else "court"
+        await self._start_case(message.guild.id, message.channel.id, message.id, message.content.strip(), source)
+
+    async def _start_case(self, guild_id: int, channel_id: int, message_id: int, content: str, source: str,
+                          elder_case_id: int | None = None) -> None:
+        """Создать/взять дело и, если этот член ещё не голосовал, вынести позицию."""
+        # Разнос по времени: члены совета не бьют в API одновременно
         await asyncio.sleep((self._member_index - 1) * 3)
-        source = "elder" if channel_id == self._inbox_channel_id else "court"
         try:
-            case = await self._get_or_create_case(guild.id, channel_id, message.id, content, source)
+            case = await self._get_or_create_case(guild_id, channel_id, message_id, content, source, elder_case_id)
         except Exception as e:
             logger.exception("Ошибка get_or_create_case: %s", e)
             return
-        if not case:
-            return
-        if await self._has_voted(case.id, self._member_index):
-            return
-        lock_key = (case.id, self._member_index)
-        if lock_key in self._processing_cases:
-            return
-        self._processing_cases.add(lock_key)
-        try:
-            law_block = await get_law_block_async(
-                self, guild.id, max_chars=10000,
-                reference_category_name=getattr(self.config, "reference_category_name", None) or "право",
-                config=self.config,
-            )
-            user_content = (
-                f"[ ДЕЛО СОВЕТА №{case.id} ]\n\n"
-                f"Источник: {source}. Содержание:\n{content[:2000]}\n\n"
-                "По закону (блок выше) и по своему характеру вынеси позицию и голос. "
-                "Голос только **За** (yes) или **Против** (no). Воздержаний нет. "
-                f"Вызови post_my_deliberation(case_id=\"{case.id}\", thoughts=\"...\", vote=\"yes\" или \"no\")."
-            )
-            messages_for_llm = [
-                {"role": "user", "content": law_block + "\n\n---\n\n" + user_content},
-            ]
-            ctx = self._agent_context(guild.id, extra={"current_case_id": case.id, "member_index": self._member_index})
-            agent = self._build_agent(ctx)
-            async with message.channel.typing():
-                try:
-                    await agent.run(messages_for_llm)
-                except Exception as e:
-                    logger.exception("Совет (член %s): ошибка агента по делу №%s: %s", self._member_index, case.id, e)
-            await self._count_votes_and_finish(guild.id, case.id)
-        finally:
-            self._processing_cases.discard(lock_key)
+        if case:
+            await self._process_case_by_id(guild_id, case.id)
 
     async def _process_case_by_id(self, guild_id: int, case_id: int) -> None:
         """Запустить голосование этого члена по уже существующему делу (например по напоминанию «не хватает голоса»)."""
@@ -245,25 +227,18 @@ class CouncilBot(RoleBot):
             guild = self.get_guild(guild_id)
             if not guild:
                 return
-            law_block = await get_law_block_async(
-                self, guild_id, max_chars=10000,
-                reference_category_name=getattr(self.config, "reference_category_name", None) or "право",
-                config=self.config,
-            )
             source = case.source or "elder"
-            content = (case.content or "")[:2000]
+            content = (case.content or "")[:6000]
             user_content = (
                 f"[ ДЕЛО СОВЕТА №{case.id} ]\n\n"
                 f"Источник: {source}. Содержание:\n{content}\n\n"
-                "По закону (блок выше) и по своему характеру вынеси позицию и голос. "
+                "По закону сервера и по своему характеру вынеси позицию и голос. "
                 "Голос только **За** (yes) или **Против** (no). Воздержаний нет. "
                 f"Вызови post_my_deliberation(case_id=\"{case.id}\", thoughts=\"...\", vote=\"yes\" или \"no\")."
             )
-            messages_for_llm = [
-                {"role": "user", "content": law_block + "\n\n---\n\n" + user_content},
-            ]
+            messages_for_llm = [{"role": "user", "content": user_content}]
             ctx = self._agent_context(guild_id, extra={"current_case_id": case.id, "member_index": self._member_index})
-            agent = self._build_agent(ctx)
+            agent = await self._build_agent(ctx)
             ch_id = self.config.channel_for_role(self.role_key, "deliberations") or self._inbox_channel_id
             channel = self.get_channel(ch_id) if ch_id else None
             if channel:
@@ -281,7 +256,8 @@ class CouncilBot(RoleBot):
         finally:
             self._processing_cases.discard(lock_key)
 
-    async def _get_or_create_case(self, guild_id: int, channel_id: int, message_id: int, content: str, source: str) -> CouncilCase | None:
+    async def _get_or_create_case(self, guild_id: int, channel_id: int, message_id: int, content: str, source: str,
+                                  elder_case_id: int | None = None) -> CouncilCase | None:
         async with _case_creation_lock:
             async with get_db() as session:
                 result = await session.execute(
@@ -299,7 +275,8 @@ class CouncilBot(RoleBot):
                     source=source,
                     source_channel_id=channel_id,
                     source_message_id=message_id,
-                    content=(content or "")[:4000],
+                    elder_case_id=elder_case_id,
+                    content=(content or "")[:8000],
                     status="open",
                 )
                 session.add(case)
@@ -360,17 +337,14 @@ class CouncilBot(RoleBot):
                     )
                     if upd.rowcount == 0:
                         return
-                ch = self.get_channel(self._inbox_channel_id)
+                ch_id = self.config.channel_for_role(self.role_key, "deliberations") or self._inbox_channel_id
+                ch = self.get_channel(ch_id) if ch_id else None
                 if ch:
                     try:
-                        nudge_text = (
-                            f"**По делу №{case_id}:** не хватает голоса члена {missing}. "
-                            f"Член совета {missing}, выскажись (За или Против) в канале обсуждений."
-                        )
-                        await ch.send(nudge_text)
-                        logger.info("Совет → [#%s]: %s", getattr(ch, "name", "?"), nudge_text[:150])
+                        await ch.send(f"**По делу №{case_id}:** не хватает голоса члена {missing}. Член совета {missing}, выскажись (За или Против).")
                     except Exception as e:
                         logger.warning("Совет: не удалось отправить напоминание по делу №%s: %s", case_id, e)
+                bus.publish(COUNCIL_VOTE_MISSING, guild_id=guild_id, case_id=case_id, member_index=missing)
             return
         if len(votes) < 3:
             return
@@ -646,17 +620,22 @@ class CouncilBot(RoleBot):
             extra["target_member_id"] = target_member_id
             extra["target_member_name"] = target_display_name or target_name
         ctx = self._agent_context(guild_id, extra=extra)
-        agent = self._build_agent(ctx)
-        result_text, tools_used = await agent.run(messages_for_llm)
-        logger.info(
-            "Совет: исполнение дела №%s завершено, вызваны инструменты: %s",
-            case_id, tools_used,
-        )
+        agent = await self._build_agent(ctx)
+        result = await agent.run(messages_for_llm)
+        logger.info("Совет: исполнение дела №%s завершено, вызваны инструменты: %s", case_id, result.tools_called)
+        guard = ctx.extra.get("guard")
+        if guard is not None and guard.blocked:
+            ch_id = self.config.channel_for_role(self.role_key, "deliberations")
+            ch = self.get_channel(ch_id) if ch_id else None
+            if ch:
+                try:
+                    await ch.send(f"**По делу №{case_id}: защита исполнения заблокировала действия:**\n" + "\n".join(f"— {b}" for b in guard.blocked[:10]))
+                except Exception:
+                    pass
 
     async def on_message(self, message: Message) -> None:
         guild = message.guild
         if not guild:
-            await self.process_commands(message)
             return
         channel_id = message.channel.id
         ch_name = getattr(message.channel, "name", channel_id)
@@ -667,60 +646,40 @@ class CouncilBot(RoleBot):
             "Совет (член %s) ← [#%s] %s%s: %s",
             self._member_index, ch_name, author_name, " (бот)" if is_bot else "", preview,
         )
-        if message.author.bot and channel_id != self._inbox_channel_id:
-            await self.process_commands(message)
-            return
         if channel_id not in (self._watch_channel_ids or []):
-            await self.process_commands(message)
             return
         content = (message.content or "").strip()
         if not content:
-            await self.process_commands(message)
+            return
+        # Дела от ботов государства приходят событиями (COUNCIL_CASE_REQUESTED) — сообщения ботов не разбираем
+        if message.author.bot:
             return
 
-        # Сообщение в council_inbox: обращение старейшины или напоминание «не хватает голоса члена N»
+        # council_inbox: указ вправе направить только старейшина (человек с ролью старейшины)
         if channel_id == self._inbox_channel_id:
-            content_lower = content.lower()
-            nudge_case_id = nudge_member = None
-            m1 = re.search(r"по делу №(\d+).*не хватает голоса члена (\d+)", content_lower, re.DOTALL)
-            if m1:
-                nudge_case_id, nudge_member = int(m1.group(1)), int(m1.group(2))
-            else:
-                m2 = re.search(r"не хватает голоса члена (\d+).*делу №(\d+)", content_lower, re.DOTALL)
-                if m2:
-                    nudge_member, nudge_case_id = int(m2.group(1)), int(m2.group(2))
-            if nudge_case_id is not None and nudge_member is not None:
-                if nudge_member == self._member_index:
-                    if not await self._has_voted(nudge_case_id, self._member_index):
-                        logger.info("Совет (член %s): напоминание по делу №%s — высказываюсь", self._member_index, nudge_case_id)
-                        await self._process_case_by_id(guild.id, nudge_case_id)
-                await self.process_commands(message)
+            member = await resolve_member(guild, message.author.id)
+            if not has_role(member, (self.config.role_ids() or {}).get("elder")):
+                logger.info("Совет: сообщение %s в council_inbox не от старейшины — не рассматриваем", message.id)
                 return
-            # Сообщения от самого бота совета (nudge и пр.) — игнорируем
-            if message.author.id == self.user.id:
-                await self.process_commands(message)
-                return
-            logger.info("Совет: обращение в council_inbox (сообщение %s, автор бот=%s) — запускаем процедуру", message.id, getattr(message.author, "bot", False))
+            logger.info("Совет: указ старейшины в council_inbox (сообщение %s) — запускаем процедуру", message.id)
             await self._process_message_as_council_case(message)
-            await self.process_commands(message)
             return
 
+        if channel_id != self._court_decisions_channel_id:
+            return
+        # Решение суда, опубликованное человеком-судьёй, исполняется после ✅ старейшины
         verdict = await self._message_elder_verdict(message)
         if verdict is False:
-            logger.info("Совет: сообщение %s помечено старейшиной как нелигитимное (крестик), не рассматриваем", message.id)
-            await self.process_commands(message)
+            logger.info("Совет: сообщение %s помечено старейшиной как нелегитимное (крестик), не рассматриваем", message.id)
             return
         if verdict is None:
             logger.debug("Совет: на сообщении %s нет галочки от старейшины, ждём маркировки", message.id)
-            await self.process_commands(message)
             return
-
         await self._process_message_as_council_case(message)
-        await self.process_commands(message)
 
     async def on_raw_reaction_add(self, payload: Any) -> None:
         """Когда старейшина ставит галочку на сообщение в council_inbox/court_decisions — запускаем рассмотрение."""
-        if not payload.guild_id or payload.channel_id not in (self._watch_channel_ids or []):
+        if not payload.guild_id or payload.channel_id not in (self._inbox_channel_id, self._court_decisions_channel_id):
             return
         if getattr(payload, "user_id", None) and payload.user_id == self.user.id:
             return

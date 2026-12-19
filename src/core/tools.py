@@ -5,11 +5,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Callable, Awaitable
-
-# Схема инструмента в формате OpenAI (function)
-# https://platform.openai.com/docs/guides/function-calling
-ToolSchema = dict[str, Any]  # {"type": "function", "function": {"name", "description", "parameters": {...}}}
+from typing import Any, Awaitable, Callable
 
 
 @dataclass
@@ -18,25 +14,33 @@ class Tool:
 
     name: str
     description: str
-    parameters: dict[str, Any]  # JSON Schema: {"properties": {...}, "required": [...]}
+    parameters: dict[str, Any]  # JSON Schema: {"type": "object", "properties": {...}, "required": [...]}
     execute: Callable[..., Awaitable[str]]
-    """execute(**kwargs) -> str; результат возвращается в LLM как tool result."""
 
     def to_openai_function(self) -> dict[str, Any]:
-        params = self.parameters if "type" in self.parameters else {"type": "object", "properties": self.parameters, "required": list(self.parameters.keys())}
+        params = self.parameters
+        if "type" not in params:
+            params = {"type": "object", "properties": params, "required": list(params.keys())}
         if "required" not in params and "properties" in params:
-            params["required"] = list(params.get("properties", {}).keys())
+            params = {**params, "required": list(params.get("properties", {}).keys())}
         return {
             "type": "function",
-            "function": {
-                "name": self.name,
-                "description": self.description,
-                "parameters": params,
-            },
+            "function": {"name": self.name, "description": self.description, "parameters": params},
         }
 
 
-def build_parameters(properties: dict[str, tuple[str, str]], required: list[str] | None = None) -> dict[str, Any]:
-    """properties: { "case_id": ("integer", "Номер дела"), "reason": ("string", "Причина") } -> JSON Schema object."""
-    props = {name: {"type": t, "description": desc} for name, (t, desc) in properties.items()}
-    return {"type": "object", "properties": props, "required": required or list(props.keys())}
+PropertySpec = tuple[str, str] | tuple[str, str, list[str]]
+
+
+def build_parameters(properties: dict[str, PropertySpec], required: list[str] | None = None) -> dict[str, Any]:
+    """
+    properties: {"case_id": ("integer", "Номер дела"), "vote": ("string", "Голос", ["yes", "no"])}
+    -> JSON Schema object. Третий элемент кортежа (необязательный) — допустимые значения (enum).
+    """
+    props: dict[str, Any] = {}
+    for name, spec in properties.items():
+        prop: dict[str, Any] = {"type": spec[0], "description": spec[1]}
+        if len(spec) > 2 and spec[2]:
+            prop["enum"] = list(spec[2])  # type: ignore[misc]
+        props[name] = prop
+    return {"type": "object", "properties": props, "required": required if required is not None else list(props.keys())}

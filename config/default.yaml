@@ -4,29 +4,31 @@
 # ID гильдии Discord
 guild_id: 499894818642591744
 
-# Каналы: ключ -> ID канала (подставьте свои ID)
-# Боты привязаны к каналам через roles.<role>.xxx_channel_key
+# Каналы: ключ -> ID канала. Боты привязаны к каналам через roles.<role>.xxx_channel_key.
+# Все каналы отсюда считаются служебными: исполнитель совета не может их удалять/менять (см. council.protect_config_channels).
 channels:
-  # Старейшины: приём заявок, публикация решений, уведомления
+  # Старейшины: приём заявок, публикация решений
   elder_inbox: 1475109427425050694
   elder_decisions: 1474353883018170509
+  # Суд: сюда старейшина передаёт дела; судьи голосуют ОТВЕТОМ на сообщение с делом («за» / «против»)
   court_inbox: 1474409653638004960
-  # Канал, откуда совет читает решения суда (если нужно исполнить — исполняют; если только теория — ничего не делают). Подставь ID канала.
+  # Решения суда, опубликованные людьми-судьями. Совет исполняет их только после ✅ живого старейшины.
   court_decisions: 1474393461078753451
+  # Указы на исполнение в совет. Писать сюда вправе только люди с ролью старейшины.
   council_inbox: 1474356901650366496
-  # Канал, куда трое членов совета пишут мысли и голоса (только «За» или «Против», без воздержаний).
+  # Обсуждение совета: позиции и голоса (только «За» или «Против»)
   council_deliberations: 1475987043849994250
-  # Блог исполнения: сюда совет пишет о созданных законах и исполненных решениях (один пост по итогу дела).
+  # Блог исполнения: один пост по итогу каждого дела
   council_execution_blog: 1474443223379218606
   prosecutor_inbox: 1474357751873405064
   kpp_inbox: 1474368849758650452
   referrals: 1475128588167680062
-  # Закон: база (гос-образующие прецеденты) и судебные прецеденты. Заполни ID каналов (напр. 📃гос-образующие-преценденты, 🧑‍⚖️-судебные-преценденты). Все агенты действуют только по закону.
+  # Закон: база (гос-образующие прецеденты) и судебные прецеденты
   law_base_precedents: 1474166251747283037
   law_judicial_precedents: 1474176048135405773
 
-# ID ролей Discord (для проверки полномочий).
-# pmj — роль ПМЖ: только пользователи с этой ролью могут обращаться к старейшинам. Если 0 — проверка отключена.
+# ID ролей Discord (для проверки полномочий). Эти роли защищены от удаления/изменения исполнителем совета.
+# pmj — только пользователи с ПМЖ могут обращаться к старейшинам. 0 — проверка отключена.
 role_ids:
   pmj: 1474389076051361874
   vnj: 1474388540786737367
@@ -35,73 +37,114 @@ role_ids:
   council: 1474393655853715550
   prosecutor: 1474391909249318994
   kpp: 1474390784621940952
+  # Боты-судьи тоже должны иметь эту роль
   judge: 1474393550866350151
 
-# Категория «право»: её подканалы содержат прецеденты и закон. Все агенты смотрят на закон и действуют только по нему.
+# Категория «право»: её каналы — закон. Сначала читаются каналы из law_channels, потом остальные каналы категории.
 reference_category_name: "📜 право"
-
-# Ключи каналов закона (из channels): база (гос-образующие) и судебные прецеденты (для суда и агентов).
 law_channels:
   base_precedents_key: law_base_precedents
   judicial_precedents_key: law_judicial_precedents
 
-# Модель и API (по умолчанию из .env: OPENAI_API_KEY, OPENAI_MODEL). Для старейшины лучше gpt-4o — точнее соблюдает сроки и инструкции; gpt-4o-mini дешевле, но может путать логику.
-openai_model: gpt-4o-mini
-# openai_base_url: https://openrouter.ai/api/v1
-# openai_model: meta-llama/llama-3.1-70b-instruct
+# Модель: общая для всех ролей; переопределить для роли — roles.<role>.model
+llm:
+  model: gpt-4o-mini
+  # base_url: https://openrouter.ai/api/v1
+  # Сколько символов закона давать моделям (≈ 4 символа на токен для латиницы, ≈ 2–3 для кириллицы)
+  law_max_chars: 24000
+  # Закон кэшируется в памяти; при изменении сообщений в каналах права кэш сбрасывается сразу
+  law_cache_minutes: 10
+  # Сколько последних сообщений читать из каждого канала права
+  law_messages_per_channel: 300
 
-# Роль совета (council) в Discord должна иметь право «Администратор» (permission integer 8), чтобы боты могли создавать роли, каналы и выполнять решения.
-# Какие боты запускать (ключи: elder, council_1, council_2, council_3, prosecutor, kpp, judge)
+# Суд
+court:
+  # Сколько судей (людей и ИИ вместе) должны единогласно проголосовать
+  judges_required: 2
+  # Срок рассмотрения в часах (по конституции — не более 16). Для тестов можно 0.05 (3 минуты).
+  deadline_hours: 16
+  # Как часто напоминать судьям о деле без голосов (минуты)
+  reminder_interval_minutes: 120
+  # Что делать, если суд одобрил: send_to_council — сразу передать в совет на исполнение; none — только опубликовать решение
+  on_approved: send_to_council
+  # Срок истёк: send_to_council (сразу передать в совет) или ask_elder (решит ИИ-старейшина: совет / вернуть в суд / закрыть)
+  on_deadline_expired: send_to_council
+  # Судьи разошлись: ask_elder или send_to_council
+  on_split: ask_elder
+  # Пауза перед голосованием ИИ-судьи (секунды) — чтобы живые судьи успели увидеть дело первыми
+  ai_vote_delay_seconds: 5
+
+# Исполнитель совета: защита от разрушительных решений
+council:
+  # Сколько разрушительных действий (бан, кик, удаление канала/роли/сообщений) допускается за одно исполнение
+  max_destructive_actions: 5
+  # Роли с такими правами нельзя создавать и выдавать исполнением (в т.ч. роль совета с правами администратора)
+  forbidden_role_permissions: [administrator, manage_guild, manage_roles, manage_webhooks]
+  protect_config_channels: true
+  protect_config_roles: true
+  # Дополнительно защищённые каналы/категории и роли
+  protected_channel_ids: []
+  protected_role_ids: []
+
+# Какие боты запускать: elder, council_1..3, judge, judge_2, judge_3 (prosecutor, kpp — в разработке).
+# Каждому нужен токен DISCORD_TOKEN_<КЛЮЧ> в .env.
+# Роль совета (council) в Discord должна иметь право «Администратор», чтобы боты совета могли исполнять решения.
 enabled_roles:
   - elder
   - council_1
   - council_2
   - council_3
+  - judge
 
-# Привязка каналов и опции по ролям
-# xxx_channel_key — ключ из блока channels выше
 roles:
   elder:
-    # Фразы, которые бот пишет сразу, пока ждёт ответ API (при 429 или долгом запросе). Если не задано — используются встроенные.
+    # Фраза-заглушка, пока модель думает (для сообщений длиннее thinking_only_over_chars символов)
     thinking_phrases: ["Дай подумать…", "Сейчас посмотрю справочники…", "Не торопи, подумаю и отвечу.", "Минутку, разбираю обращение.", "Минутку, подумаю…", "Да подожди блядь, заебал."]
-    # При длине сообщения > 40 символов бот отвечает только одной фразой из thinking_phrases, без вызова модели.
     thinking_only_over_chars: 40
-    # Когда старейшина решил не отвечать (обращение не к нему) — отправить одну из этих фраз. Если не задано — встроенный список.
+    # Ответ на оскорбление (модель вернула ОСКОРБЛЕНИЕ): одна фраза отсюда или эмодзи сервера
     skip_reply_phrases: ["Поконкретнее будь", "Это не ко мне.", "Пошел нахуй с таким", "Теряйся в страхе", "Я сейчас занят", "Не смогу помочь", "Я не знаю, что делать", "Я пока какаю, не могу дать ответ, посерьезнее подвигайся чуть."]
-    # Срок, за который суд должен принять решение (оба судьи). Часы, можно дробное: 0.25 = 15 мин, 1 = 1 ч, 24 = 1 сут. По истечении старейшина решает по закону.
-    court_deadline_hours: 0.02
-    # Интервал (минут) проверки дел с истёкшим сроком суда: старейшина пишет в суд и действует по закону (наблюдение за процессами).
-    deadline_check_interval_minutes: 1
-    # Интервал (минут) проверки каналов надзора: новые сообщения вносятся в отчёт, голоса судей пересчитываются, решения заносятся в БД.
-    channel_sync_interval_minutes: 1
-    inbox_channel_key: elder_inbox      # куда граждане пишут заявки
-    decisions_channel_key: elder_decisions  # куда бот публикует решения
-    outbox_channel_key: elder_inbox     # куда отвечать по умолчанию (можно тред)
+    # Как часто проверять сроки суда, напоминать судьям и доделывать возвращённые дела (минуты)
+    deadline_check_interval_minutes: 2
+    inbox_channel_key: elder_inbox
+    decisions_channel_key: elder_decisions
+    outbox_channel_key: elder_inbox
     notify_court_channel_key: court_inbox
     notify_council_channel_key: council_inbox
     referrals_channel_key: referrals
-    # Каналы надзора: решения суда, судебные прецеденты, поступающие запросы в суд, совет, прокурор, КПП, рефералы
+    # Надзор: в этих каналах старейшина проверяет легитимность действий людей (👎 + запись в журнал при нарушении)
     watch_channel_keys: [court_inbox, court_decisions, law_judicial_precedents, council_inbox, prosecutor_inbox, kpp_inbox, referrals]
-    # Зарезервировано: каналы, в которые старейшина может отправлять уведомления (в коде пока не используется)
-    may_notify_channel_keys: [elder_inbox, elder_decisions, court_inbox, council_inbox, prosecutor_inbox, kpp_inbox, referrals]
+    # Проверять моделью (по закону) сообщения в каналах надзора без жёстких правил (прокурор, КПП, рефералы).
+    # Каждое такое сообщение — один запрос к модели. false — только детерминированные проверки ролей.
+    oversight_llm: true
+    # Публиковать в канал решений сообщение о каждом нелегитимном действии (иначе только 👎 и журнал)
+    oversight_announce: false
+    # Вырезать из ответов гражданам моралистские фразы («призываю уважать…»), если модель их всё же написала
+    strip_moralizing: true
+    # Каналы, в которые старейшина может писать через send_message (inbox и канал решений разрешены всегда)
+    may_notify_channel_keys: [court_inbox, council_inbox, prosecutor_inbox, kpp_inbox, referrals]
 
-  # Совет: трое членов (council_1, council_2, council_3) — общие каналы, разные промпты
+  # ИИ-судья: голосует по делам наравне с людьми. judge_2, judge_3 берут эти настройки, если своих нет.
+  judge:
+    inbox_channel_key: court_inbox
+    notify_court_channel_key: court_inbox
+    # model: gpt-4o
+
+  # Совет: трое членов — общие каналы, разные промпты (prompts/council_N_system.md)
   council_1:
     inbox_channel_key: council_inbox
     deliberations_channel_key: council_deliberations
     court_decisions_channel_key: court_decisions
     execution_blog_channel_key: council_execution_blog
-    # deliberations — чтобы получать напоминания «не хватает голоса» (напоминания постим туда, не в inbox, чтобы не создавать второе дело)
-    watch_channel_keys: [council_inbox, court_decisions, council_deliberations]
+    watch_channel_keys: [council_inbox, court_decisions]
   council_2:
     inbox_channel_key: council_inbox
     deliberations_channel_key: council_deliberations
     court_decisions_channel_key: court_decisions
     execution_blog_channel_key: council_execution_blog
-    watch_channel_keys: [council_inbox, court_decisions, council_deliberations]
+    watch_channel_keys: [council_inbox, court_decisions]
   council_3:
     inbox_channel_key: council_inbox
     deliberations_channel_key: council_deliberations
     court_decisions_channel_key: court_decisions
     execution_blog_channel_key: council_execution_blog
-    watch_channel_keys: [council_inbox, court_decisions, council_deliberations]
+    watch_channel_keys: [council_inbox, court_decisions]

@@ -1,3 +1,12 @@
-basuni
-data
+# Виртуальное окружение и секреты
+basuni/
+.venv/
 .env
+
+# Данные (SQLite)
+data/
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/

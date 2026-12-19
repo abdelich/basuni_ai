@@ -1,19 +1,12 @@
 """
-Память переписок агентов: сохранение и загрузка по контексту (канал, тред, роль).
-Ветки разговоров: контекст «о чём речь» по каждой ветке (канал/тред/автор) и общий обзор по каналам.
+Память переписок агентов: история по каналу/треду/автору и краткий контекст веток («о чём речь»).
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
-
 from sqlalchemy import select
 
-from .db import get_db
-from .models import AgentConversationMessage, AgentConversationBranch
-
-
-def _branch_key(guild_id: int, role_key: str, channel_id: int, thread_id: int | None, author_id: int | None) -> tuple:
-    return (guild_id, role_key, channel_id, thread_id or 0, author_id or 0)
+from .db import get_db, utcnow
+from .models import AgentConversationBranch, AgentConversationMessage
 
 
 async def save_message(
@@ -28,9 +21,9 @@ async def save_message(
     role: str,
     content: str,
 ) -> None:
-    """Сохранить одно сообщение в историю переписки и обновить last_activity_at ветки."""
+    """Сохранить сообщение. Для ответа ассистента author_id — тот, кому он отвечал (для фильтра по собеседнику)."""
     async with get_db() as session:
-        msg = AgentConversationMessage(
+        session.add(AgentConversationMessage(
             guild_id=guild_id,
             role_key=role_key,
             channel_id=channel_id,
@@ -41,10 +34,8 @@ async def save_message(
             author_display_name=author_display_name,
             role=role,
             content=content,
-        )
-        session.add(msg)
-        now = datetime.now(timezone.utc)
-        await _upsert_branch_activity(session, role_key, guild_id, channel_id, thread_id, author_id, case_id, now)
+        ))
+        await _upsert_branch_activity(session, role_key, guild_id, channel_id, thread_id, author_id, case_id)
 
 
 async def load_recent_messages(
@@ -52,173 +43,110 @@ async def load_recent_messages(
     guild_id: int,
     channel_id: int,
     thread_id: int | None,
-    limit: int = 24,
+    limit: int = 20,
     author_id: int | None = None,
+    max_chars: int = 12000,
 ) -> list[dict[str, str]]:
     """
-    Загрузить последние сообщения переписки для контекста (канал/тред).
-    Если задан author_id — только диалог с этим пользователем (его реплики и ответы старейшины ему),
-    чтобы контекст был разный для разных людей.
-    Возвращает список {"role": "user"|"assistant", "content": "..."} для передачи в LLM.
+    Последние сообщения переписки (в хронологическом порядке) для контекста LLM.
+    author_id — только диалог с этим собеседником. max_chars — бюджет на историю (старое отбрасывается).
     """
-    async with get_db() as session:
-        q = (
-            select(AgentConversationMessage)
-            .where(
-                AgentConversationMessage.guild_id == guild_id,
-                AgentConversationMessage.role_key == role_key,
-                AgentConversationMessage.channel_id == channel_id,
-                AgentConversationMessage.thread_id == thread_id,
-            )
-            .order_by(AgentConversationMessage.created_at.asc())
-        )
-        result = await session.execute(q)
-        rows = result.scalars().all()
+    q = select(AgentConversationMessage).where(
+        AgentConversationMessage.guild_id == guild_id,
+        AgentConversationMessage.role_key == role_key,
+        AgentConversationMessage.channel_id == channel_id,
+        AgentConversationMessage.thread_id.is_(None) if thread_id is None else AgentConversationMessage.thread_id == thread_id,
+    )
     if author_id is not None:
-        # Оставляем только диалог с этим автором: его реплики и ответы ассистента сразу после них
-        filtered: list[AgentConversationMessage] = []
-        for i, r in enumerate(rows):
-            if r.role == "user" and r.author_id == author_id:
-                filtered.append(r)
-            elif r.role == "assistant" and i > 0 and rows[i - 1].role == "user" and rows[i - 1].author_id == author_id:
-                filtered.append(r)
-        rows = filtered[-limit * 2 :] if len(filtered) > limit * 2 else filtered
-    else:
-        rows = rows[-limit:]
-    out = []
-    for r in rows:
-        out.append({"role": r.role, "content": r.content or ""})
+        q = q.where(AgentConversationMessage.author_id == author_id)
+    q = q.order_by(AgentConversationMessage.id.desc()).limit(limit)
+    async with get_db() as session:
+        rows = (await session.execute(q)).scalars().all()
+    out: list[dict[str, str]] = []
+    used = 0
+    for r in rows:  # от новых к старым
+        content = r.content or ""
+        if used + len(content) > max_chars and out:
+            break
+        used += len(content)
+        out.append({"role": r.role, "content": content})
+    out.reverse()
+    # История для API не должна начинаться с ответа ассистента
+    while out and out[0]["role"] != "user":
+        out.pop(0)
     return out
 
 
-async def _upsert_branch_activity(
-    session, role_key: str, guild_id: int, channel_id: int, thread_id: int | None,
-    author_id: int | None, case_id: int | None, at: datetime,
-) -> None:
-    """Обновить или создать запись ветки и сдвинуть last_activity_at."""
-    q = select(AgentConversationBranch).where(
+def _branch_query(role_key: str, guild_id: int, channel_id: int, thread_id: int | None, author_id: int | None):
+    return select(AgentConversationBranch).where(
         AgentConversationBranch.guild_id == guild_id,
         AgentConversationBranch.role_key == role_key,
         AgentConversationBranch.channel_id == channel_id,
-        AgentConversationBranch.thread_id == (thread_id if thread_id else None),
-        AgentConversationBranch.author_id == (author_id if author_id else None),
+        AgentConversationBranch.thread_id.is_(None) if not thread_id else AgentConversationBranch.thread_id == thread_id,
+        AgentConversationBranch.author_id.is_(None) if not author_id else AgentConversationBranch.author_id == author_id,
     )
-    result = await session.execute(q)
-    branch = result.scalars().one_or_none()
+
+
+async def _upsert_branch_activity(session, role_key: str, guild_id: int, channel_id: int, thread_id: int | None,
+                                  author_id: int | None, case_id: int | None) -> None:
+    branch = (await session.execute(_branch_query(role_key, guild_id, channel_id, thread_id, author_id))).scalars().first()
+    now = utcnow()
     if branch:
-        branch.last_activity_at = at
-        branch.updated_at = at
+        branch.last_activity_at = now
+        branch.updated_at = now
         if case_id is not None:
             branch.current_case_id = case_id
     else:
         session.add(AgentConversationBranch(
-            guild_id=guild_id,
-            role_key=role_key,
-            channel_id=channel_id,
-            thread_id=thread_id,
-            author_id=author_id,
-            current_case_id=case_id,
-            last_activity_at=at,
-            updated_at=at,
+            guild_id=guild_id, role_key=role_key, channel_id=channel_id, thread_id=thread_id,
+            author_id=author_id, current_case_id=case_id, last_activity_at=now, updated_at=now,
         ))
 
 
-async def save_branch_summary(
-    role_key: str,
-    guild_id: int,
-    channel_id: int,
-    thread_id: int | None,
-    author_id: int | None,
-    summary: str,
-    case_id: int | None = None,
-) -> None:
-    """Сохранить краткий контекст ветки «о чём речь». Вызывать при разборе ответа агента (строка КОНТЕКСТ:)."""
+async def save_branch_summary(role_key: str, guild_id: int, channel_id: int, thread_id: int | None,
+                              author_id: int | None, summary: str, case_id: int | None = None) -> None:
+    """Сохранить краткий контекст ветки «о чём речь» (строка КОНТЕКСТ: в ответе агента)."""
     async with get_db() as session:
-        q = select(AgentConversationBranch).where(
-            AgentConversationBranch.guild_id == guild_id,
-            AgentConversationBranch.role_key == role_key,
-            AgentConversationBranch.channel_id == channel_id,
-            AgentConversationBranch.thread_id == (thread_id if thread_id else None),
-            AgentConversationBranch.author_id == (author_id if author_id else None),
-        )
-        result = await session.execute(q)
-        branch = result.scalars().one_or_none()
-        now = datetime.now(timezone.utc)
+        branch = (await session.execute(_branch_query(role_key, guild_id, channel_id, thread_id, author_id))).scalars().first()
+        now = utcnow()
+        text = (summary or "").strip()[:2000]
         if branch:
-            branch.summary = (summary or "").strip()[:2000]
+            branch.summary = text
             branch.updated_at = now
             if case_id is not None:
                 branch.current_case_id = case_id
         else:
             session.add(AgentConversationBranch(
-                guild_id=guild_id,
-                role_key=role_key,
-                channel_id=channel_id,
-                thread_id=thread_id,
-                author_id=author_id,
-                summary=(summary or "").strip()[:2000],
-                current_case_id=case_id,
-                last_activity_at=now,
-                updated_at=now,
+                guild_id=guild_id, role_key=role_key, channel_id=channel_id, thread_id=thread_id,
+                author_id=author_id, summary=text, current_case_id=case_id, last_activity_at=now, updated_at=now,
             ))
 
 
-async def load_branch_summary(
-    role_key: str,
-    guild_id: int,
-    channel_id: int,
-    thread_id: int | None,
-    author_id: int | None,
-) -> tuple[str | None, int | None]:
-    """Загрузить сохранённый контекст ветки: (summary, current_case_id)."""
+async def load_branch_summary(role_key: str, guild_id: int, channel_id: int, thread_id: int | None,
+                              author_id: int | None) -> tuple[str | None, int | None]:
+    """(summary, current_case_id) ветки."""
     async with get_db() as session:
-        q = select(AgentConversationBranch).where(
-            AgentConversationBranch.guild_id == guild_id,
-            AgentConversationBranch.role_key == role_key,
-            AgentConversationBranch.channel_id == channel_id,
-            AgentConversationBranch.thread_id == (thread_id if thread_id else None),
-            AgentConversationBranch.author_id == (author_id if author_id else None),
-        )
-        result = await session.execute(q)
-        branch = result.scalars().one_or_none()
-        if not branch:
-            return (None, None)
-        return (branch.summary, branch.current_case_id)
+        branch = (await session.execute(_branch_query(role_key, guild_id, channel_id, thread_id, author_id))).scalars().first()
+    return (branch.summary, branch.current_case_id) if branch else (None, None)
 
 
-async def load_all_branch_summaries(
-    role_key: str,
-    guild_id: int,
-    limit: int = 15,
-    channel_names: dict[int, str] | None = None,
-) -> list[dict]:
-    """
-    Загрузить последние активные ветки (канал/тред/автор) с их контекстом для общего обзора.
-    channel_names: опционально {channel_id: "название"} для читаемого вывода.
-    Возвращает список {"channel_id", "thread_id", "author_id", "author_display_name", "summary", "current_case_id", "last_activity_at"}.
-    """
+async def load_all_branch_summaries(role_key: str, guild_id: int, limit: int = 8,
+                                    channel_names: dict[int, str] | None = None) -> list[dict]:
+    """Последние активные ветки с контекстом — общий обзор «что происходит в других разговорах»."""
+    q = (
+        select(AgentConversationBranch)
+        .where(AgentConversationBranch.guild_id == guild_id, AgentConversationBranch.role_key == role_key,
+               AgentConversationBranch.summary.isnot(None))
+        .order_by(AgentConversationBranch.last_activity_at.desc())
+        .limit(limit)
+    )
     async with get_db() as session:
-        q = (
-            select(AgentConversationBranch)
-            .where(
-                AgentConversationBranch.guild_id == guild_id,
-                AgentConversationBranch.role_key == role_key,
-            )
-            .order_by(AgentConversationBranch.last_activity_at.desc())
-            .limit(limit * 2)
-        )
-        result = await session.execute(q)
-        rows = result.scalars().all()
-    out = []
-    for r in rows[:limit]:
-        ch_name = (channel_names or {}).get(r.channel_id) if channel_names else None
-        out.append({
-            "channel_id": r.channel_id,
-            "channel_name": ch_name or str(r.channel_id),
-            "thread_id": r.thread_id,
-            "author_id": r.author_id,
-            "summary": r.summary or "(нет контекста)",
-            "current_case_id": r.current_case_id,
-            "last_activity_at": r.last_activity_at,
-        })
-    return out
+        rows = (await session.execute(q)).scalars().all()
+    return [{
+        "channel_id": r.channel_id,
+        "channel_name": (channel_names or {}).get(r.channel_id) or str(r.channel_id),
+        "thread_id": r.thread_id,
+        "author_id": r.author_id,
+        "summary": r.summary,
+        "current_case_id": r.current_case_id,
+    } for r in rows]

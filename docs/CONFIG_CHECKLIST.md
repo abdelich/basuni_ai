@@ -1,61 +1,43 @@
 # Что заполнить для запуска BasuniAI
 
-## 1. Файл `.env` (обязательно)
+## 1. `.env`
 
-Создай `.env` в корне проекта (скопируй из `.env.example`). Заполни:
+Скопируй `.env.example` в `.env`. Файл `.env` в `.gitignore`, реальные ключи храни только в нём.
 
-| Переменная | Нужно для | Обязательно |
-|------------|-----------|-------------|
-| `DISCORD_TOKEN_ELDER` | Бот «Старейшина» | **Да** (при `enabled_roles: [elder]`) |
-| `OPENAI_API_KEY` | Ответы агента (GPT) | **Да** |
-| `DATABASE_URL` | БД (дела, сообщения) | Нет — по умолчанию SQLite в `data/basuni.db` |
-| `OPENAI_MODEL` | Модель GPT | Нет — по умолчанию `gpt-4o-mini` |
-| `DISCORD_TOKEN_COUNCIL`, `DISCORD_TOKEN_PROSECUTOR`, … | Другие боты | Только если добавишь их в `enabled_roles` в YAML |
+| Переменная | Для чего | Обязательна |
+|---|---|---|
+| `OPENAI_API_KEY` | ответы моделей | да |
+| `DISCORD_TOKEN_<РОЛЬ>` | по токену на каждую роль из `enabled_roles`: `ELDER`, `COUNCIL_1..3`, `JUDGE`, `JUDGE_2`… | да, для включённых ролей |
+| `OPENAI_MODEL` | переопределить `llm.model` из YAML | нет |
+| `OPENAI_BASE_URL` | OpenRouter или локальная модель | нет |
+| `DATABASE_URL` | другая БД | нет, по умолчанию `data/basuni.db` |
 
-**Важно:** В `.env.example` не храни реальные ключи — только подставь свои значения в локальный `.env` (он в `.gitignore`).
+Каждой роли нужно своё приложение в Discord Developer Portal со своим токеном. Если у роли нет токена, она не запустится, но остальные боты продолжат работать: ошибка будет в логе.
 
----
+## 2. `config/default.yaml`
 
-## 2. Файл `config/default.yaml`
+- `guild_id` — ID сервера.
+- `channels` — ID каналов: ПКМ по каналу → «Копировать ID» (нужен режим разработчика). Канал с ID `0` считается отсутствующим.
+- `role_ids` — ID ролей. `pmj: 0` отключает проверку ПМЖ.
+- `reference_category_name` и `law_channels` — где лежит закон.
+- `llm.model` — модель по умолчанию. Для отдельной роли можно задать `roles.<роль>.model`: например, судьям — более сильную модель.
+- `court.deadline_hours` — срок суда, по конституции не больше 16. Для быстрых тестов можно поставить `0.05` (3 минуты).
+- `court.judges_required` — сколько судей должны проголосовать единогласно, по умолчанию 2.
+- `council.*` — ограничения исполнителя совета (см. docs/ARCHITECTURE.md, раздел «Совет»).
+- `enabled_roles` — какие боты запускать.
 
-У тебя уже заполнены:
+## 3. Discord
 
-- `guild_id` — ID сервера Discord  
-- `channels` — ID каналов (elder_inbox, elder_decisions, court_inbox, council_inbox, …)  
-- `role_ids` — ID ролей (pmj, elder, council, prosecutor, judge, …)  
-- `reference_category_name` — категория с законом (например «📜 право»)  
-- `enabled_roles: [elder]`  
-- `roles.elder` — привязка каналов старейшин  
+- **Developer Portal → Bot → Privileged Gateway Intents:** включи **Message Content** и **Server Members** у **каждого** бота. Без Server Members роли авторов не видны, и голоса судей не засчитываются.
+- **Права ботов:** View Channels, Send Messages, Read Message History, Add Reactions — во всех каналах из `channels`.
+- **Роли ботов:**
+  - боту старейшины — роль старейшины;
+  - ИИ-судьям — роль судьи (иначе их голос не будет выглядеть как голос суда, а в логе появится предупреждение);
+  - ботам совета — роль совета с правом «Администратор», чтобы исполнять решения. Сама эта роль защищена: исполнением её выдать нельзя.
 
-**Проверь:**
+## 4. Минимум для старта
 
-- **ID гильдии** — совпадает с твоим сервером (ПКМ по названию сервера → «Копировать ID сервера»).
-- **ID каналов** — каждый канал: ПКМ → «Копировать ID канала». Должны совпадать ключи в `channels:` и ключи в `roles.elder.*_channel_key`.
-- **ID ролей** — ПКМ по роли в «Управление сервером» → «Копировать ID роли». Роль `pmj` обязательна для проверки «только с ПМЖ».
-- **Категория «право»** — точное название категории в Discord, в которой лежат каналы с законом/прецедентами (с эмодзи или без).
-
-Если подключаешь других ботов (council, prosecutor, judge, kpp):
-
-- Добавь их в `enabled_roles`.
-- Добавь в `.env` соответствующие токены: `DISCORD_TOKEN_COUNCIL`, `DISCORD_TOKEN_PROSECUTOR` и т.д.
-- В `config/default.yaml` добавь блоки `roles.council`, `roles.prosecutor` и т.д. по аналогии с `roles.elder` (inbox, decisions, notify_* и т.п.).
-
----
-
-## 3. Discord Developer Portal
-
-- Создай приложение (или используй существующее).
-- В разделе **Bot** создай бота и скопируй **Token** → это `DISCORD_TOKEN_ELDER`.
-- Включи **Privileged Gateway Intents**:  
-  - **Server Members Intent** — чтобы бот видел участников и их роли (иначе «роли автора» могут быть пустыми).  
-- Пригласи бота на сервер по OAuth2 URL с правами: Read Message History, Send Messages, View Channels, Read Messages.
-
----
-
-## 4. Итог: минимум для работы старейшины
-
-1. **`.env`**: `DISCORD_TOKEN_ELDER=...`, `OPENAI_API_KEY=...`
-2. **`config/default.yaml`**: уже заполнен под твой сервер (guild_id, channels, role_ids, reference_category_name, roles.elder).
-3. **Discord**: Server Members Intent включён, бот на сервере, права на чтение/отправку в нужных каналах.
-
-После этого запуск `python main.py` (или через оркестратор) должен поднимать бота «Старейшина» и он будет читать закон из категории «право», принимать обращения и уведомлять суд/совет.
+1. `.env`: `OPENAI_API_KEY` + токены для `enabled_roles`.
+2. `config/default.yaml`: `guild_id`, `channels`, `role_ids`, категория права.
+3. Интенты включены, боты на сервере и с нужными ролями.
+4. `python main.py`.

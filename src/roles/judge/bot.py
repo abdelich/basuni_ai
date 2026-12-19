@@ -1,0 +1,156 @@
+"""
+ИИ-судья. Голосует по делам, которые старейшина передал в суд, наравне с живыми судьями.
+
+- Узнаёт о новом деле через событие CASE_SENT_TO_COURT (без разбора текста канала).
+- Решает только по закону сервера; голос — структурированный вызов cast_vote (за/против + обоснование).
+- Голос пишется в БД и публикуется в канале суда ответом на сообщение дела; старейшина подсчитывает голоса.
+- При старте и периодически доголосовывает по делам, пропущенным, пока бот был выключен.
+- На упоминание в канале суда отвечает (поясняет позицию по закону).
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+from typing import Any
+
+from discord import Message  # type: ignore[reportMissingImports]
+
+from src.core.discord_guild import has_role
+from src.core.messaging import send_long
+from src.core.runtime import CASE_SENT_TO_COURT, COURT_VOTE_RECORDED, bus
+from src.core.tools import Tool, build_parameters
+from src.roles.base import RoleBot, RoleDeps
+from src.services import cases as case_svc
+from src.services import court as court_svc
+
+logger = logging.getLogger("basuni.judge")
+
+RESUME_INTERVAL_SECONDS = 300
+
+
+class JudgeBot(RoleBot):
+    def __init__(self, deps: RoleDeps, role_key: str = "judge", **kwargs: Any) -> None:
+        super().__init__(role_key=role_key, deps=deps, **kwargs)
+        self._busy: set[int] = set()
+
+    @property
+    def court_channel_id(self) -> int | None:
+        return self.config.channel_for_role(self.role_key, "notify_court")
+
+    async def setup_hook(self) -> None:
+        await super().setup_hook()
+        bus.subscribe(CASE_SENT_TO_COURT, self._on_case_sent)
+        self.loop.create_task(self._resume_loop())
+
+    async def on_ready(self) -> None:
+        await super().on_ready()
+        guild = self.get_guild(self.config.guild_id)
+        member = guild.get_member(self.user.id) if (guild and self.user) else None
+        judge_role = self.config.role_ids().get("judge")
+        if member is not None and judge_role and not has_role(member, judge_role):
+            logger.warning("ИИ-судья %s: у бота нет роли судьи на сервере. Голоса учитываются, но выдайте роль для наглядности.", self.role_key)
+
+    async def _on_case_sent(self, guild_id: int, case_id: int) -> None:
+        await self.wait_until_ready()
+        await asyncio.sleep(self.config.court_settings().ai_vote_delay_seconds)
+        await self.deliberate(guild_id, case_id)
+
+    async def _resume_loop(self) -> None:
+        await self.wait_until_ready()
+        await asyncio.sleep(10)
+        while not self.is_closed():
+            try:
+                guild_id = self.config.guild_id
+                for case in await case_svc.pending_court_cases(guild_id):
+                    if not await court_svc.has_voted(case.id, self.user.id):
+                        await self.deliberate(guild_id, case.id)
+            except Exception:
+                logger.exception("ИИ-судья: ошибка доголосования")
+            await asyncio.sleep(RESUME_INTERVAL_SECONDS)
+
+    def _vote_tool(self, guild_id: int, case: Any, outcome: dict[str, Any]) -> Tool:
+        async def cast_vote(vote: str, reasoning: str) -> str:
+            vote = (vote or "").strip().lower()
+            if vote not in ("yes", "no"):
+                return "vote: yes (за) или no (против). Воздержаний нет."
+            reasoning = (reasoning or "").strip() or "без обоснования"
+            if not await court_svc.record_vote(guild_id, case.id, self.user.id, vote, source="ai", reasoning=reasoning):
+                return "Дело уже не в суде — голос не принят."
+            outcome["vote"] = vote
+            channel = self.get_channel(self.court_channel_id or 0)
+            if channel is not None:
+                reference = None
+                if case.court_message_id:
+                    try:
+                        reference = await channel.fetch_message(case.court_message_id)
+                    except Exception:
+                        reference = None
+                me = channel.guild.get_member(self.user.id)
+                name = getattr(me, "display_name", None) or self.user.name
+                text = (f"**Судья {name} по делу №{case_svc.case_number(case)}:** {reasoning}\n"
+                        f"**Голос: {'За' if vote == 'yes' else 'Против'}**")
+                try:
+                    await send_long(channel, text, reference=reference)
+                except Exception:
+                    logger.exception("ИИ-судья: не удалось опубликовать голос")
+            bus.publish(COURT_VOTE_RECORDED, guild_id=guild_id, case_id=case.id)
+            return "Голос записан и опубликован."
+
+        return Tool(
+            "cast_vote", "Твой голос по делу: yes (за) или no (против) и обоснование по закону сервера.",
+            build_parameters({"vote": ("string", "yes — за, no — против", ["yes", "no"]),
+                              "reasoning": ("string", "Обоснование: какие статьи закона применимы и почему")}),
+            cast_vote,
+        )
+
+    async def deliberate(self, guild_id: int, case_id: int) -> None:
+        if case_id in self._busy or self.user is None:
+            return
+        self._busy.add(case_id)
+        try:
+            case = await case_svc.get_case(guild_id, case_id)
+            if case is None or not await court_svc.is_case_pending(case_id) or await court_svc.has_voted(case_id, self.user.id):
+                return
+            n = case_svc.case_number(case)
+            retrial = (case.returned_to_court_count or 0) > 0
+            user = (
+                f"[ ДЕЛО №{n} ]\nТип: {case_svc.type_label(case.case_type)}\nОбратился: <@{case.author_id}>\n"
+                f"Решение старейшины: передать в суд. Обоснование старейшины: {case.elder_reasoning or '—'}\n"
+                + (f"ВНИМАНИЕ: повторное рассмотрение. {case.sent_to_court_content.splitlines()[0] if case.sent_to_court_content else ''}\n" if retrial else "")
+                + f"\nСуть обращения:\n{case.initial_content or '—'}\n\nВынеси решение через cast_vote."
+            )
+            outcome: dict[str, Any] = {}
+            agent = self.make_agent(self.load_system_prompt(), [self._vote_tool(guild_id, case, outcome)],
+                                    context_blocks=[await self.law_text(guild_id)], max_tool_rounds=1, name=self.role_key)
+            await agent.run([{"role": "user", "content": user}], force_tool="cast_vote")
+            logger.info("ИИ-судья %s: дело №%s — %s", self.role_key, n, outcome.get("vote", "голос не подан"))
+        except Exception:
+            logger.exception("ИИ-судья: ошибка рассмотрения дела %s", case_id)
+        finally:
+            self._busy.discard(case_id)
+
+    async def on_message(self, message: Message) -> None:
+        """Упоминание судьи в канале суда — пояснить позицию по закону (без голосования)."""
+        if message.author.bot or not message.guild or self.user is None:
+            return
+        if message.channel.id != self.court_channel_id or self.user not in message.mentions:
+            return
+        guild_id = message.guild.id
+        pending = await case_svc.pending_court_cases(guild_id)
+        lines = []
+        for c in pending[:10]:
+            votes = await court_svc.get_votes(c.id)
+            mine = next((v for v in votes if v.judge_id == self.user.id), None)
+            lines.append(f"№{case_svc.case_number(c)} — {(c.initial_content or '')[:200]} — мой голос: "
+                         + (f"{'за' if mine.vote == 'yes' else 'против'} ({(mine.reasoning or '')[:300]})" if mine else "ещё не подан"))
+        context = "Дела в суде:\n" + ("\n".join(lines) if lines else "нет")
+        agent = self.make_agent(self.load_system_prompt(), [], context_blocks=[await self.law_text(guild_id)], name=self.role_key)
+        async with message.channel.typing():
+            result = await agent.run([{"role": "user", "content": f"{context}\n\nВопрос от {message.author.display_name}: {message.clean_content}\n"
+                                                                     "Ответь коротко, по закону сервера. Голосовать здесь не нужно."}])
+        if result.reply:
+            await send_long(message.channel, result.reply, reference=message)
+
+
+def create_judge_bot(deps: RoleDeps, role_key: str = "judge") -> RoleBot:
+    return JudgeBot(deps=deps, role_key=role_key)

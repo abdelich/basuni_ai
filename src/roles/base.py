@@ -3,13 +3,23 @@
 """
 from __future__ import annotations
 
-from abc import ABC, abstractmethod
+import logging
+from abc import ABC
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from discord import Intents
-from discord.ext import commands
+from discord import Intents  # type: ignore[reportMissingImports]
+from discord.ext import commands  # type: ignore[reportMissingImports]
+
+from src.core.agent import Agent
+from src.core.config import base_role_key
+from src.core.law import law_cache
+from src.core.messaging import SAFE_MENTIONS
+from src.core.runtime import register_bot
+from src.core.tools import Tool
+
+logger = logging.getLogger("basuni.roles")
 
 
 @dataclass
@@ -22,26 +32,21 @@ class RoleDeps:
 
 
 class RoleBot(commands.Bot, ABC):
-    """
-    Бот с привязкой к одной конституционной роли.
-    Оркестратор создаёт экземпляр через фабрику роли; интенты и префикс задаёт подкласс.
-    """
+    """Бот одной конституционной роли. Оркестратор создаёт экземпляр через фабрику роли."""
 
-    def __init__(
-        self,
-        role_key: str,
-        deps: RoleDeps,
-        command_prefix: str = "!",
-        intents: Intents | None = None,
-        **kwargs: Any,
-    ) -> None:
+    def __init__(self, role_key: str, deps: RoleDeps, command_prefix: str = "!", intents: Intents | None = None, **kwargs: Any) -> None:
         intents = intents or Intents.default()
         intents.message_content = True
         intents.guilds = True
         intents.members = True
+        kwargs.setdefault("allowed_mentions", SAFE_MENTIONS)
         super().__init__(command_prefix=command_prefix, intents=intents, **kwargs)
         self.role_key = role_key
         self.deps = deps
+        # Сброс кэша закона при любых изменениях в каналах права (слушатели не мешают on_message подклассов)
+        self.add_listener(self._law_on_message, "on_message")
+        self.add_listener(self._law_on_raw_change, "on_raw_message_edit")
+        self.add_listener(self._law_on_raw_change, "on_raw_message_delete")
 
     @property
     def config(self) -> Any:
@@ -51,37 +56,70 @@ class RoleBot(commands.Bot, ABC):
     def prompts_dir(self) -> Path:
         return self.deps.prompts_dir
 
-    def load_system_prompt(self) -> str:
-        """Загружает системный промпт роли из файла prompts/{role_key}_system.md."""
-        path = self.prompts_dir / f"{self.role_key}_system.md"
-        if not path.exists():
-            return ""
-        return path.read_text(encoding="utf-8")
+    @property
+    def base_role(self) -> str:
+        return base_role_key(self.role_key)
 
-    async def setup_hook(self) -> None:
-        """Регистрация когов и т.д. Переопределять в подклассе."""
-        await super().setup_hook()
+    # --- Промпты и агент ---
+    def load_prompt(self, name: str) -> str:
+        path = self.prompts_dir / name
+        return path.read_text(encoding="utf-8") if path.exists() else ""
+
+    def load_system_prompt(self) -> str:
+        """prompts/{role_key}_system.md, иначе prompts/{базовая_роль}_system.md (judge_2 → judge)."""
+        return self.load_prompt(f"{self.role_key}_system.md") or self.load_prompt(f"{self.base_role}_system.md")
+
+    async def law_text(self, guild_id: int) -> str:
+        return await law_cache.get(self, guild_id, self.config)
+
+    def make_agent(
+        self,
+        system_prompt: str,
+        tools: list[Tool],
+        *,
+        context_blocks: list[str] | None = None,
+        max_tool_rounds: int = 6,
+        name: str | None = None,
+        **kwargs: Any,
+    ) -> Agent:
+        return Agent(
+            system_prompt=system_prompt,
+            tools=tools,
+            api_key=self.deps.openai_api_key,
+            model=self.config.model_for_role(self.role_key),
+            base_url=self.config.openai_base_url,
+            max_tool_rounds=max_tool_rounds,
+            context_blocks=context_blocks,
+            cache_key=f"basuni-{name or self.role_key}",
+            name=name or self.role_key,
+            **kwargs,
+        )
+
+    # --- События ---
+    async def on_ready(self) -> None:
+        if self.user:
+            register_bot(self.role_key, self.user.id)
+        guild = self.get_guild(self.config.guild_id) if self.config.guild_id else None
+        logger.info("Бот %s вошёл как %s; сервер: %s", self.role_key, self.user, getattr(guild, "name", "НЕ НАЙДЕН (проверь guild_id и приглашение бота)"))
+
+    async def _law_on_message(self, message: Any) -> None:
+        if message.guild and law_cache.is_law_channel(self.config, message.channel):
+            law_cache.invalidate(message.guild.id)
+
+    async def _law_on_raw_change(self, payload: Any) -> None:
+        guild_id = getattr(payload, "guild_id", None)
+        channel = self.get_channel(getattr(payload, "channel_id", 0) or 0)
+        if guild_id and channel is not None and law_cache.is_law_channel(self.config, channel):
+            law_cache.invalidate(guild_id)
 
 
 @dataclass
 class RoleDescriptor:
-    """
-    Описание роли для реестра. Оркестратор по enabled_roles загружает дескрипторы
-    и создаёт ботов через create_bot.
-    """
+    """Описание роли для реестра: ключ и фабрика бота."""
     role_key: str
     create_bot: Callable[[RoleDeps], RoleBot]
-    """Фабрика: по зависимостям создаёт экземпляр бота (токен бот получает при запуске снаружи)."""
 
 
-def descriptor(role_key: str) -> Callable[[Callable[[RoleDeps], RoleBot]], RoleDescriptor]:
-    """Декоратор для регистрации фабрики бота как роли."""
-    def wrap(fn: Callable[[RoleDeps], RoleBot]) -> RoleDescriptor:
-        return RoleDescriptor(role_key=role_key, create_bot=fn)
-    return wrap
-
-
-# Реестр заполняется при импорте модулей ролей; оркестратор читает из roles.ROLE_REGISTRY
 _REGISTRY: dict[str, RoleDescriptor] = {}
 
 
