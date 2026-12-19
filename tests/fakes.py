@@ -126,6 +126,7 @@ class FakeChannel:
         self.guild = guild
         self.category = category
         self.category_id = getattr(category, "id", None)
+        self.topic: str | None = None
         self.sent: list[FakeMessage] = []
         self.history_messages: list[FakeMessage] = []
         self.history_calls = 0

@@ -15,13 +15,16 @@ from typing import TYPE_CHECKING, Any
 from sqlalchemy import select, update
 
 from src.core.agent_ctx import AgentContext
-from src.core.db import get_db, utcnow
+from src.core.db import as_utc, get_db, utcnow
 from src.core.discord_guild import (
+    find_members,
     get_channel_content_async,
     get_guild_channels_json,
     get_guild_roles_and_members_json,
     get_member_roles_json_async,
+    has_role,
 )
+from src.core.law_index import find_articles
 from src.core.messaging import send_to_channel_id
 from src.core.models import ElderCourtLog
 from src.core.tools import Tool, build_parameters
@@ -161,6 +164,13 @@ def make_elder_tools(ctx: AgentContext, *, mode: str = "inbox") -> list[Tool]:
             state["petition_done"] = f"дубликат дела №{case_svc.case_number(dup)}"
             return (f"Такое обращение уже подано: дело №{case_svc.case_number(dup)} ({case_svc.case_status_ru(dup)}). "
                     "Новое дело не создано — сообщи гражданину номер и статус.")
+        recent = await case_svc.recent_case_by_author(gid, author_id, minutes=30)
+        if recent is not None and not state.get("recent_case_warned"):
+            state["recent_case_warned"] = True
+            return (f"Внимание: этот гражданин {case_svc.format_duration(int((utcnow() - as_utc(recent.created_at)).total_seconds()))} назад "
+                    f"подал дело №{case_svc.case_number(recent)}: «{(recent.initial_content or '')[:200]}». Если сейчас то же "
+                    f"требование (другими словами) — новое дело не создавай, скажи, что дело №{case_svc.case_number(recent)} уже в суде. "
+                    f"Если это другое требование — вызови accept_petition ещё раз.")
         reasoning = (reasoning or "").strip() or "Заявка оформлена по процедуре (ст. 19)."
         case = await case_svc.create_case(
             gid, author_id, int(ctx.extra.get("channel_id") or 0), ctx.extra.get("thread_id"), text, case_type,
@@ -229,6 +239,9 @@ def make_elder_tools(ctx: AgentContext, *, mode: str = "inbox") -> list[Tool]:
         text = (summary or "").strip()
         if len(text) < 10:
             return "Опиши суть жалобы: кто, что нарушил, когда — словами гражданина."
+        if len((ctx.extra.get("message_content") or "").strip()) < 25:
+            return ("Для прокурора мало сведений: жалоба — это кто, что нарушил, когда. Ничего не передано. Если человек "
+                    "требует изменить роли или правила — это заявка в суд (предложи формулировку), а не жалоба.")
         ids = bot.config.channel_ids_for_keys(["prosecutor_inbox"])
         if not ids:
             return "Приёмная прокуратуры не настроена (channels.prosecutor_inbox). Подскажи гражданину обратиться туда самому."
@@ -247,6 +260,73 @@ def make_elder_tools(ctx: AgentContext, *, mode: str = "inbox") -> list[Tool]:
                                 text[:400], {"reason": (reason or "")[:400]}, legitimacy="approved")
         return ("Передано в приёмную прокуратуры. Скажи гражданину своими словами: передал прокурору, "
                 "он проверит, есть ли состав нарушения, и решит, возбуждать ли дело.")
+
+    # ---------- Выдача ВНЖ (только если закон даёт старейшинам это право) ----------
+    async def grant_vnj(member: str, article: str, reason: str) -> str:
+        if ctx.extra.get("mode") != "inbox":
+            return "ВНЖ выдаётся только по обращению гражданина в канале старейшин."
+        if state.get("vnj_done"):
+            return f"По этому сообщению ВНЖ уже обработан ({state['vnj_done']}). Повторно не вызывай."
+        if not ctx.extra.get("author_has_pmj"):
+            return "Просить о выдаче ВНЖ может только гражданин с ПМЖ. ВНЖ не выдан — объясни это гражданину."
+        law = await bot.law_text(gid)
+        articles = find_articles(law, article)
+        if not articles:
+            return (f"Статьи {article} в законе нет. ВНЖ не выдан. Выдать ВНЖ ты можешь, только если в законе есть статья, "
+                    f"которая даёт это право старейшинам; иначе ВНЖ выдаёт КПП после фильтрации.")
+        granting = [a for a in articles
+                    if not a.rejected and a.has_point_with(("внж",), ("старейшин",), ("выда", "предоставл", "присва"))]
+        if not granting:
+            return (f"Статья {article} не даёт старейшинам права выдавать ВНЖ (в ней нет такого полномочия, или это "
+                    f"отклонённое решение суда). ВНЖ не выдан. Скажи гражданину, что по действующему закону ВНЖ выдаёт КПП, "
+                    f"а дать это право старейшинам можно законопроектом или инициативой. Это не заявка в суд — "
+                    f"reject_petition не вызывай, просто ответь.")
+        guild = bot.get_guild(gid)
+        roles = bot.config.role_ids()
+        if all(a.has_point_with(("отсутств",), ("кпп",)) for a in granting):  # право — только когда инспектора КПП нет
+            kpp_role = guild.get_role(int(roles.get("kpp") or 0)) if roles.get("kpp") else None
+            inspectors = [m for m in getattr(kpp_role, "members", []) if not getattr(m, "bot", False)]
+            if inspectors:
+                return (f"По статье {article} старейшины выдают ВНЖ только при отсутствии инспектора КПП, а он есть: "
+                        + ", ".join(getattr(m, "display_name", str(m.id)) for m in inspectors)
+                        + ". ВНЖ не выдан — направь к инспектору КПП.")
+        found = await find_members(guild, member)
+        if not found:
+            return f"Участник «{member}» не найден. Уточни у гражданина ник или упоминание."
+        if len(found) > 1:
+            return "Подходят несколько участников: " + ", ".join(getattr(m, "display_name", str(m.id)) for m in found[:6]) + ". Уточни, кого именно."
+        target = found[0]
+        name = getattr(target, "display_name", str(target.id))
+        if getattr(target, "bot", False):
+            return f"{name} — бот, ВНЖ ботам не выдаётся."
+        if has_role(target, roles.get("pmj")) or has_role(target, roles.get("vnj")):
+            return f"У {name} уже есть ВНЖ или ПМЖ — выдавать нечего."
+        blocked = [r.name for r in target.roles if r.name in set(bot.config.role_config(bot.role_key).get("vnj_blocked_roles") or [])]
+        if blocked:
+            return f"У {name} роль «{blocked[0]}»: по закону носитель этой роли не может иметь других ролей. ВНЖ не выдан."
+        vnj_role = guild.get_role(int(roles.get("vnj") or 0))
+        if vnj_role is None:
+            return "Роль ВНЖ не настроена (roles.vnj в конфиге) — выдать не могу. Сообщи гражданину."
+        why = f"ВНЖ по просьбе гражданина {ctx.extra.get('author_name') or ctx.extra.get('author_id')}, ст. {article}"
+        try:
+            await target.add_roles(vnj_role, reason=why[:500])
+            temp_role = guild.get_role(int(roles.get("temporary") or 0))
+            if temp_role is not None and has_role(target, temp_role.id):
+                await target.remove_roles(temp_role, reason=why[:500])  # статусы не совмещаются
+        except Exception as e:
+            logger.warning("Не удалось выдать ВНЖ %s: %s", target.id, e)
+            return ("Discord не дал выдать роль (нужно право «Управлять ролями», и роль старейшины должна быть выше ВНЖ). "
+                    "ВНЖ не выдан — сообщи гражданину.")
+        author_id = ctx.extra.get("author_id")
+        state["vnj_done"] = f"ВНЖ выдан {name}"
+        await office.post_elder_decision(
+            f"**ВНЖ выдан** <@{target.id}> по просьбе <@{author_id}> (ПМЖ).\nОснование: статья {article}. {reason.strip()}"
+        )
+        await journal.log_event(gid, int(ctx.extra.get("channel_id") or 0), ctx.extra.get("message_id"),
+                                int(author_id) if author_id else None, "elder_grant_vnj", f"{name}: {reason.strip()}"[:400],
+                                {"target_id": target.id, "article": str(article)}, legitimacy="approved")
+        return (f"Готово: {name} получил ВНЖ (временный пропуск снят, если был), решение опубликовано в канале решений. "
+                f"Скажи гражданину коротко: выдал, по какой статье.")
 
     # ---------- Список инструментов ----------
     info_tools = [
@@ -316,6 +396,17 @@ def make_elder_tools(ctx: AgentContext, *, mode: str = "inbox") -> list[Tool]:
                  "summary": ("string", "Суть жалобы словами гражданина: кто, что нарушил, когда, доказательства если есть"),
                  "reason": ("string", "Почему передаёшь прокурору (коротко, со ссылкой на статью, если есть)"),
              }, required=["summary"]), refer_to_prosecutor),
+        Tool("grant_vnj",
+             "ВЫДАТЬ ВНЖ человеку по просьбе гражданина с ПМЖ — только если в законе есть статья, которая даёт старейшинам "
+             "это право (сейчас по закону ВНЖ выдаёт КПП после фильтрации). Перед вызовом проверь все условия этой статьи "
+             "(например, отсутствие инспектора КПП — по списку ролей в [ СЕРВЕР ]). Код проверит: ПМЖ у просящего, что статья "
+             "есть и говорит о ВНЖ и старейшинах, что у человека ещё нет ВНЖ/ПМЖ; выдаст роль, снимет временный пропуск, "
+             "опубликует решение.",
+             build_parameters({
+                 "member": ("string", "Кому выдать: упоминание <@id>, ID или ник"),
+                 "article": ("string", "Номер статьи закона, которая даёт старейшинам право выдавать ВНЖ"),
+                 "reason": ("string", "Коротко: кто просит и почему условия статьи выполнены"),
+             }), grant_vnj),
         Tool("mark_court_log_legitimacy", "Пометить запись журнала надзора: approved или rejected.",
              build_parameters({"log_id": ("string", "id записи"), "legitimacy": ("string", "approved | rejected", ["approved", "rejected"])}),
              mark_court_log_legitimacy),

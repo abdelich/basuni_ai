@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import json
+import re
+import unicodedata
 import logging
 from typing import Any
 
@@ -55,26 +57,12 @@ def get_server_brief(bot: Any, guild_id: int, config: Any, max_chars: int = 9000
     guild = bot.get_guild(guild_id)
     if not guild:
         return "Сервер недоступен (бот не на сервере или нет кэша)."
-    key_by_role_id = {int(rid): key for key, rid in (config.role_ids() if config else {}).items() if rid}
     total = getattr(guild, "member_count", None) or len(getattr(guild, "members", []) or [])
-    roles = sorted((r for r in guild.roles if not r.is_default()), key=lambda r: -int(getattr(r, "position", 0) or 0))
-    service = [r for r in roles if getattr(r, "managed", False)]  # роли интеграций: у каждого бота своя, людям не выдаются
-    roles = [r for r in roles if not getattr(r, "managed", False)]
+    roles, service = _roles_split(guild)
     lines = ["[ СЕРВЕР ]",
              f"Роли сервера: {len(roles)}, от старшей к младшей, с участниками. Это единственный источник правды «кто есть кто»: "
              f"на вопросы о ролях и людях отвечай по этому списку полностью. Всего участников: {total}."]
-    for role in roles:
-        members = list(role.members)
-        tags = []
-        key = key_by_role_id.get(int(role.id))
-        if key:
-            tags.append(f"гос-роль: {ROLE_LABELS_RU.get(key, key)}")
-        with_ids = len(members) <= 5
-        names = ", ".join(f"{_display(m)}{f' ({m.id})' if with_ids else ''}{' [бот]' if getattr(m, 'bot', False) else ''}"
-                          for m in members[:members_per_role])
-        more = f" и ещё {len(members) - members_per_role}" if len(members) > members_per_role else ""
-        tag = f" [{'; '.join(tags)}]" if tags else ""
-        lines.append(f"«{role.name}» ({role.id}){tag} — {len(members)}: {names or 'никого'}{more}")
+    lines.extend(role_lines(guild, config, roles, members_per_role=members_per_role))
     if service:
         lines.append("Служебные роли ботов (интеграции, людям не выдаются): " + ", ".join(f"«{r.name}»" for r in service))
     lines.append("Каналы (#имя — id — категория; кто видит канал — инструмент get_channels):")
@@ -85,6 +73,49 @@ def get_server_brief(bot: Any, guild_id: int, config: Any, max_chars: int = 9000
     if len(text) > max_chars:
         text = text[:max_chars] + "\n[... сводка обрезана; используй get_channels / get_roles_and_members ...]"
     return text
+
+
+def fold_name(text: str) -> str:
+    """Имя для поиска: без регистра и «украшений» (подчёркивания-комбинаторы вроде «͟», ударения, ё → е)."""
+    decomposed = unicodedata.normalize("NFKD", text or "")
+    return "".join(c for c in decomposed if not unicodedata.combining(c)).lower().replace("ё", "е").strip()
+
+
+def _roles_split(guild: Any) -> tuple[list[Any], list[Any]]:
+    """Роли от старшей к младшей: (обычные, служебные роли интеграций ботов)."""
+    roles = sorted((r for r in guild.roles if not r.is_default()), key=lambda r: -int(getattr(r, "position", 0) or 0))
+    return [r for r in roles if not getattr(r, "managed", False)], [r for r in roles if getattr(r, "managed", False)]
+
+
+def role_lines(guild: Any, config: Any, roles: list[Any] | None = None, *, members_per_role: int = 30,
+               with_ids: bool = True) -> list[str]:
+    """Строки ««роль» — N: имена» для списка ролей (по умолчанию — все обычные роли сервера)."""
+    key_by_role_id = {int(rid): key for key, rid in (config.role_ids() if config else {}).items() if rid}
+    out = []
+    for role in (roles if roles is not None else _roles_split(guild)[0]):
+        members = list(role.members)
+        key = key_by_role_id.get(int(role.id))
+        tag = f" [гос-роль: {ROLE_LABELS_RU.get(key, key)}]" if key and with_ids else ""
+        show_ids = with_ids and len(members) <= 5
+        names = ", ".join(f"{_display(m)}{f' ({m.id})' if show_ids else ''}{' [бот]' if getattr(m, 'bot', False) else ''}"
+                          for m in members[:members_per_role])
+        more = f" и ещё {len(members) - members_per_role}" if len(members) > members_per_role else ""
+        rid = f" ({role.id})" if with_ids else ""
+        out.append(f"«{role.name}»{rid}{tag} — {len(members)}: {names or 'никого'}{more}")
+    return out
+
+
+def roles_digest(guild: Any, config: Any, question: str) -> str:
+    """Выписка ролей под вопрос: названная роль («кто судьи») — её строка; иначе все роли. Для подсказки модели."""
+    roles, _ = _roles_split(guild)
+    q = (question or "").lower().replace("ё", "е")
+    stop = {"кто", "еще", "есть", "тут", "здесь", "какие", "какая", "какой", "роли", "роль", "ролей", "все", "всех", "вообще",
+            "сейчас", "это", "там", "носит", "носят", "список", "полный", "давай", "целом"}
+    stems = [w[:4] for w in re.findall(r"[а-яa-z]{3,}", q) if w not in stop]
+    named = [r for r in roles if any(s and s in (r.name or "").lower().replace("ё", "е") for s in stems)]
+    picked = named or roles
+    head = "Кто носит эти роли" if named else f"Все роли сервера ({len(roles)}), от старшей к младшей"
+    return head + ":\n" + "\n".join(role_lines(guild, config, picked, members_per_role=15, with_ids=False))
 
 
 def get_guild_channels_json(bot: Any, guild_id: int) -> str:
@@ -153,6 +184,7 @@ def _member_json(member: Any) -> dict[str, Any]:
         "display_name": _display(member),
         "name": getattr(member, "name", ""),
         "roles": [r.name for r in member.roles if not r.is_default()],
+        **({"bot": True} if getattr(member, "bot", False) else {}),
     }
 
 
@@ -174,10 +206,10 @@ async def get_member_roles_json_async(bot: Any, guild_id: int, query: str) -> st
         if member is None:
             return json.dumps({"error": f"Участник с ID {q} не найден."}, ensure_ascii=False)
         return json.dumps([_member_json(member)], ensure_ascii=False)
-    q_lower = q.lower()
-    matches = [
+    q_fold = fold_name(q)
+    matches = [  # боты тоже: судья робот, члены совета — носители ролей
         _member_json(m) for m in guild.members
-        if not getattr(m, "bot", False) and (q_lower in (m.display_name or "").lower() or q_lower in (m.name or "").lower())
+        if q_fold in fold_name(m.display_name) or q_fold in fold_name(m.name)
     ]
     if not matches:
         return json.dumps({"error": f"Никто не найден по запросу «{q}»."}, ensure_ascii=False)
@@ -206,6 +238,22 @@ async def get_channel_content_async(bot: Any, channel_id: int, limit: int = 40) 
     except Exception as e:
         return json.dumps({"error": f"Не удалось прочитать канал: {e!r}"}, ensure_ascii=False)
     return "\n---\n".join(lines) if lines else "В канале нет сообщений или нет доступа на чтение."
+
+
+async def find_members(guild: Any, query: str) -> list[Any]:
+    """Участники по упоминанию <@id>, ID или имени: точное совпадение имени важнее подстроки. Боты — в конце."""
+    q = (query or "").strip().lstrip("@")
+    if not q or guild is None:
+        return []
+    digits = q.strip("<@!>")
+    if digits.isdigit():
+        member = await resolve_member(guild, int(digits))
+        return [member] if member is not None else []
+    low = fold_name(q)
+    names = lambda m: {fold_name(getattr(m, "display_name", "")), fold_name(getattr(m, "name", ""))}  # noqa: E731
+    exact = [m for m in guild.members if low in names(m)]
+    found = exact or [m for m in guild.members if any(low in n for n in names(m))]
+    return sorted(found, key=lambda m: bool(getattr(m, "bot", False)))
 
 
 def has_role(member: Any, role_id: int | None) -> bool:

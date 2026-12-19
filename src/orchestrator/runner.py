@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from src.core.config import load_config
@@ -28,7 +29,14 @@ def _mask(key: str | None) -> str:
 
 def run(config_path: Path | None = None) -> None:
     """Синхронная точка входа."""
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(name)s] %(levelname)s: %(message)s")
+    fmt = "%(asctime)s [%(name)s] %(levelname)s: %(message)s"
+    logging.basicConfig(level=logging.INFO, format=fmt)
+    # Тот же лог — в файл data/logs/basuni.log (5 файлов по 5 МБ), чтобы разбирать, что делали боты
+    log_dir = Path("data") / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    file_handler = RotatingFileHandler(log_dir / "basuni.log", maxBytes=5_000_000, backupCount=5, encoding="utf-8")
+    file_handler.setFormatter(logging.Formatter(fmt))
+    logging.getLogger().addHandler(file_handler)
     logging.getLogger("discord").setLevel(logging.WARNING)
     logging.getLogger("httpx").setLevel(logging.WARNING)
     config = load_config(config_path)

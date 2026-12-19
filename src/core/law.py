@@ -58,7 +58,9 @@ async def read_channel_as_document(bot: Any, channel_id: int, limit: int) -> str
         async for msg in channel.history(limit=limit):
             content = (msg.content or "").strip()
             if content:
-                parts.append(content)
+                at = getattr(msg, "created_at", None)
+                # Дата публикации: видно, какая норма новее (поздняя важнее ранней) и что приняли недавно
+                parts.append(f"(опубликовано {at:%d.%m.%Y})\n{content}" if at else content)
     except Exception as e:
         logger.warning("Не удалось прочитать канал закона %s: %s", channel_id, e)
         return None

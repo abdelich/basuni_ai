@@ -12,7 +12,7 @@ import json
 import logging
 import re
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Callable, Any
 
 from src.core.tools import Tool
 
@@ -110,6 +110,9 @@ class Agent:
         client: Any = None,
         temperature: float | None = None,
         name: str = "agent",
+        require_tool: bool = False,
+        parallel_tool_calls: bool | None = None,
+        force_finish: Callable[[], bool] | None = None,
     ) -> None:
         self.system_prompt = system_prompt
         self.tools = tools
@@ -123,6 +126,12 @@ class Agent:
         self.tool_priority = tool_priority
         self.temperature = temperature
         self.name = name
+        # require_tool: каждый раунд модель обязана вызвать инструмент (ответ — через finish_tool, без лишнего раунда)
+        self.require_tool = require_tool
+        # parallel_tool_calls=False: по одному инструменту за раунд — ответ пишется уже после результата действия
+        self.parallel_tool_calls = parallel_tool_calls
+        # force_finish() → True: следующим раундом модель обязана вызвать finish_tool (например, исчерпан лимит справок)
+        self.force_finish = force_finish
         self._client = client
         self._tool_by_name = {t.name: t for t in tools}
 
@@ -226,7 +235,9 @@ class Agent:
                 elif finish_tool and (must_finish or round_ == self.max_tool_rounds):
                     kwargs["tool_choice"] = {"type": "function", "function": {"name": finish_tool}}
                 else:
-                    kwargs["tool_choice"] = "auto"
+                    kwargs["tool_choice"] = "required" if self.require_tool else "auto"
+                if self.parallel_tool_calls is not None:
+                    kwargs["parallel_tool_calls"] = self.parallel_tool_calls
             if self.temperature is not None:
                 kwargs["temperature"] = self.temperature
             if self.cache_key and not self.base_url:
@@ -272,6 +283,8 @@ class Agent:
                 result.reply = (msg.content or "").strip()
                 self._log_done(result)
                 return result
+            if finish_tool and self.force_finish is not None and self.force_finish():
+                must_finish = True
             if self.stop_after_tools & set(names_this_round):
                 result.reply = "Исполнение завершено."
                 self._log_done(result)

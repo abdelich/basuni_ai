@@ -240,6 +240,16 @@ async def find_duplicate(guild_id: int, author_id: int, content: str, within_hou
     return None
 
 
+async def recent_case_by_author(guild_id: int, author_id: int, minutes: int = 30) -> ElderCase | None:
+    """Последнее дело автора, поданное за последние `minutes` минут (защита от повторной подачи того же другими словами)."""
+    since = utcnow() - timedelta(minutes=minutes)
+    async with get_db() as session:
+        return (await session.execute(
+            select(ElderCase).where(ElderCase.guild_id == guild_id, ElderCase.author_id == author_id,
+                                    ElderCase.created_at >= since.replace(tzinfo=None)).order_by(ElderCase.id.desc()).limit(1)
+        )).scalars().first()
+
+
 async def update_case(case_id: int, **values: Any) -> None:
     async with get_db() as session:
         await session.execute(update(ElderCase).where(ElderCase.id == case_id).values(**values))
