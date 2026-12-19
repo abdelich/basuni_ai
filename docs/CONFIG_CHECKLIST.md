@@ -26,7 +26,7 @@
 - `court.elder_vote_retry_minutes` — через сколько минут повторить запрос голоса старейшины, если срок истёк, а он не ответил.
 - `council.*` — ограничения исполнителя совета, `vote_deadline_minutes` (срок голосования совета), `planner_max_rounds` (см. docs/ARCHITECTURE.md, раздел «Совет»).
 - `appeals.window_hours` — сколько часов после решения суда можно подать апелляцию.
-- `precedents.*` — автоматические прецеденты: `enabled`, `include_rejected`, `channel_key`.
+- `precedents.*` — автоматические прецеденты: `enabled`, `include_rejected`, `channel_key`, `use_llm` (оформление статьи ИИ-судьёй).
 - `office.check_interval_minutes` — как часто канцелярия проверяет сроки и повторяет незавершённые запросы.
 - `enabled_roles` — какие боты запускать.
 

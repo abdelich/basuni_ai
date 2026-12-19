@@ -108,6 +108,8 @@ class PrecedentSettings:
     # Публиковать прецедент и по отклонённым делам (иначе — только по одобренным)
     include_rejected: bool = True
     channel_key: str = "law_judicial_precedents"
+    # Оформлять статью моделью ИИ-судьи (название, положения); false или судья не запущен — шаблон
+    use_llm: bool = True
 
 
 class Config:
@@ -285,6 +287,7 @@ class Config:
             enabled=bool(p.get("enabled", True)),
             include_rejected=bool(p.get("include_rejected", True)),
             channel_key=str(p.get("channel_key") or PrecedentSettings.channel_key),
+            use_llm=bool(p.get("use_llm", True)),
         )
 
     @property

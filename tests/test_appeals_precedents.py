@@ -3,7 +3,7 @@ from datetime import timedelta
 
 from src.core.db import utcnow
 from src.core.runtime import APPEAL_FILED, bus
-from src.office.precedents import format_precedent
+from src.office.precedents import Draft, format_article, split_provisions
 from src.services import appeals as appeals_svc
 from src.services import cases as case_svc
 from src.services import court as court_svc
@@ -117,33 +117,75 @@ def test_appeal_send_to_council_when_court_approved_without_execution():
 
 def test_header_numbering_ignores_article_refs_in_text():
     texts = [
-        "**Судебный прецедент №4**\nДело №9 — см. ст. 19, прецедент №40 упоминается в тексте",
-        "## Судебный прецедент № 2",
-        "Обсуждение: судебный прецедент №99 не является заголовком? — является, если в начале строки",
-        "Текст без заголовка, ст. 120",
+        "**Статья №22. Законопроект о введении Гос. Службы**\n1) см. ст. 40",
+        'Статья 19. "принятие старейшинами гражданских инициатив"',
+        "Обсуждение: по ст. 120 и статье 99 в тексте",
     ]
-    assert precedent_svc.max_header_number(texts[:2], precedent_svc.PRECEDENT_HEADER_RE) == 4
-    assert precedent_svc.max_header_number(["**Статья №12. О суде**", "см. статья 50"], precedent_svc.ARTICLE_HEADER_RE) == 12
+    assert precedent_svc.max_header_number(texts, precedent_svc.ARTICLE_HEADER_RE) == 22
     assert precedent_svc.max_header_number(["Текст: ст. 120"], precedent_svc.ARTICLE_HEADER_RE) == 0
 
 
-def test_precedent_numbering_continues_channel_and_is_once_per_case():
+def test_split_provisions():
+    assert split_provisions("Закон о роли X:\n1) первое\n2) второе\nпродолжение") == ("Закон о роли X", ["первое", "второе продолжение"])
+    assert split_provisions("Законопроект о роли Z: 1) раз; 2) два.") == ("Законопроект о роли Z", ["раз", "два"])
+    assert split_provisions("просто текст без пунктов") == ("просто текст без пунктов", [])
+
+
+def test_decision_precedent_format_and_numbering():
     async def body():
         office, bots = make_office()
         channel = bots["elder"].ch("law_judicial_precedents")
-        await channel.send("**Судебный прецедент №5**\nстарый прецедент")
-        case = await decided_case()
+        await channel.send("**Статья №22. Законопроект о введении Гос. Службы**\n\n1) …")
+        case = await case_svc.create_case(GUILD_ID, 3, 101, None, "Прошение о лишении роли «кгб» гражданина Minerea",
+                                          "civil_initiative", decision="referendum_approved", reasoning="ст. 19")
+        await case_svc.transition(case.id, case_svc.IN_COURT, event="sent_to_court", sent_to_court_at=utcnow())
+        await court_svc.record_vote(GUILD_ID, case.id, 1, "yes", reasoning="Не противоречит ст. 16")
+        await court_svc.record_vote(GUILD_ID, case.id, 2, "yes")
+        await court_svc.finalize(case.id, court_svc.APPROVED)
         votes = await court_svc.get_votes(case.id)
-        assert await office.precedents.publish(case, court_svc.APPROVED, votes) == 6
+        assert await office.precedents.publish(case, court_svc.APPROVED, votes) == 23
         assert await office.precedents.publish(case, court_svc.APPROVED, votes) is None  # не дублируется
-        other = await decided_case(court_svc.REJECTED, (("1", "no"), ("2", "no")), text="другое дело")
-        assert await office.precedents.publish(other, court_svc.REJECTED, await court_svc.get_votes(other.id)) == 7
-        assert channel.sent[-1].content.startswith("**Судебный прецедент №7**")
-        assert "отклонено" in channel.sent[-1].content
+        text = channel.sent[-1].content
+        assert text.startswith("**Статья №23. Дело №1: Прошение о лишении роли «кгб» гражданина Minerea**")
+        assert "1) Предмет:" in text and "2) Решение суда: одобрено." in text and "Не противоречит ст. 16" in text
+        assert (await precedent_svc.for_case(GUILD_ID, case.id)).kind == precedent_svc.DECISION
+
+        rejected_bill = await decided_case(court_svc.REJECTED, (("1", "no"), ("2", "no")), text="Законопроект: 1) отменить суд")
+        assert await office.precedents.publish(rejected_bill, court_svc.REJECTED, await court_svc.get_votes(rejected_bill.id)) == 24
+        assert "Решение суда: отклонено" in channel.sent[-1].content  # отклонённый законопроект — запись решения, не закон
+
+        # «законопроект» о лишении роли без положений — запись решения, а не статья закона (как на реальном сервере)
+        no_points = await decided_case(text="Законопроект — лишение роли «кгб» гражданина Minerea")
+        assert await office.precedents.publish(no_points, court_svc.APPROVED, await court_svc.get_votes(no_points.id)) == 25
+        assert channel.sent[-1].content.startswith("**Статья №25. Дело №")
+        assert (await precedent_svc.for_case(GUILD_ID, no_points.id)).kind == precedent_svc.DECISION
     run_db(body)
 
 
-def test_precedents_disabled_or_rejected_excluded():
+def test_drafter_output_used_and_failures_fall_back():
+    async def body():
+        office, bots = make_office()
+        channel = bots["elder"].ch("law_judicial_precedents")
+
+        async def drafter(kind, case, outcome, votes, template):
+            assert kind == precedent_svc.LAW and template.points == ["раз", "два"]
+            return Draft("Закон о наблюдателях", ["Роль выдаёт суд.", "Прав модерации нет."])
+        office.precedents.set_drafter(drafter)
+        case = await decided_case(text="Законопроект о роли Наблюдатель: 1) раз; 2) два")
+        assert await office.precedents.publish(case, court_svc.APPROVED, await court_svc.get_votes(case.id)) == 1
+        assert channel.sent[-1].content.startswith("**Статья №1. Закон о наблюдателях**\n\n1) Роль выдаёт суд.\n2) Прав модерации нет.")
+        assert "по делу №1" in channel.sent[-1].content  # подпись из шаблона сохраняется
+
+        async def broken(*args):
+            raise RuntimeError("модель недоступна")
+        office.precedents.set_drafter(broken)
+        other = await decided_case(text="Законопроект о роли DJ: 1) для музыкантов")
+        assert await office.precedents.publish(other, court_svc.APPROVED, await court_svc.get_votes(other.id)) == 2
+        assert channel.sent[-1].content.startswith("**Статья №2. Законопроект о роли DJ**")
+    run_db(body)
+
+
+def test_precedents_disabled_for_rejected():
     async def body():
         from tests.fakes import make_config
         office, bots = make_office(make_config(precedents={"include_rejected": False}))
@@ -153,10 +195,5 @@ def test_precedents_disabled_or_rejected_excluded():
     run_db(body)
 
 
-def test_format_precedent_contains_reasoning():
-    case = type("C", (), {"id": 1, "guild_case_number": 3, "initial_content": "Законопроект", "case_type": "bill",
-                          "court_decided_at": utcnow()})()
-    vote = type("V", (), {"judge_id": 1, "vote": "yes", "source": "ai", "reasoning": "Не противоречит ст. 4"})()
-    text = format_precedent(2, case, court_svc.APPROVED, [vote], lambda v: "Судья ИИ")
-    assert text.startswith("**Судебный прецедент №2**") and "Дело №3" in text
-    assert "Не противоречит ст. 4" in text and "одобрено" in text
+def test_format_article():
+    assert format_article(5, Draft("Название", ["а", "б"], "_подпись_")) == "**Статья №5. Название**\n\n1) а\n2) б\n\n_подпись_"

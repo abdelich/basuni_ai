@@ -108,11 +108,15 @@ def test_two_judges_approve_precedent_and_council():
         assert council_case is not None and council_case.status == council_svc.OPEN
         assert opened and opened[0]["council_case_id"] == council_case.id
 
-        # прецедент опубликован автоматически: номер, суть, голоса, обоснование живого судьи
+        # одобренный законопроект — сразу статья закона в общей нумерации (положения из текста законопроекта)
         prec = bot.ch("law_judicial_precedents").sent
-        assert len(prec) == 1 and prec[0].content.startswith("**Судебный прецедент №1**")
-        assert "Дело №1" in prec[0].content and "ст. 4" in prec[0].content
-        assert (await precedent_svc.for_case(GUILD_ID, case.id)).number == 1
+        assert len(prec) == 1
+        assert prec[0].content.startswith("**Статья №1. Законопроект о создании роли «Наблюдатель»**")
+        assert "1) роль выдаётся судом\n2) роль без прав модерации" in prec[0].content
+        assert "по делу №1" in prec[0].content
+        record = await precedent_svc.for_case(GUILD_ID, case.id)
+        assert record.number == 1 and record.kind == precedent_svc.LAW
+        assert "Статья №1" in bot.ch("court_decisions").sent[-1].content  # решение суда ссылается на прецедент
     run_db(body)
 
 

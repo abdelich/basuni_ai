@@ -361,7 +361,7 @@ async def publish_law_article(env: ActionEnv, title: str, text: str) -> str:
     body = (text or "").strip()
     if len(body) < 5:
         raise ActionFailed("пустой текст статьи")
-    number = await last_article_number(ch) + 1
+    number = await last_article_number(ch, env.guild.id) + 1
     await send_long(ch, f"**Статья №{number}. {(title or 'Без названия').strip()[:200]}**\n\n{body[:3800]}")
     law_cache.invalidate(env.guild.id)
     return f"опубликована статья №{number} «{title}»"

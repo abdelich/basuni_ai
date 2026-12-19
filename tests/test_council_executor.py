@@ -6,7 +6,7 @@ import discord  # type: ignore[reportMissingImports]
 from src.core.runtime import reset_runtime
 from src.roles.council.actions import ACTIONS, ActionEnv, ActionFailed, catalog_text, resolve_refs, run_action
 from src.roles.council.executor import CouncilExecutor, parse_plan, report_text, validate_plan
-from tests.fakes import CH, ROLE, FakeBot, make_config
+from tests.fakes import CH, ROLE, FakeBot, make_config, run_db
 
 
 def make_bot():
@@ -75,17 +75,27 @@ def test_actions_change_roles_and_report_failures():
 
 
 def test_publish_law_article_numbers_by_headers():
-    bot = make_bot()
-    law = bot.ch("law_judicial_precedents")
-
     async def run():
+        bot = make_bot()
+        law = bot.ch("law_judicial_precedents")
         await law.send("**Статья №7. О ролях**\n\n1) ...")
-        await law.send("**Судебный прецедент №3**\nДело №2 · законопроект — см. ст. 19 и ст. 40")
+        await law.send("Обсуждение дела №2 — см. ст. 19 и ст. 40")
         env = ActionEnv(client=bot, guild=bot.guild, config=bot.config)
         out = await run_action(env, "publish_law_article", {"title": "О наблюдателях", "text": "1) Роль выдаёт суд."})
         assert "№8" in out
         assert law.sent[-1].content.startswith("**Статья №8. О наблюдателях**")
-    asyncio.run(run())
+    run_db(run)
+
+
+def test_law_already_published_by_court_blocks_duplicate():
+    bot = make_bot()
+    plan = parse_plan("s", [
+        {"action": "publish_law_article", "args": {"title": "X", "text": "1) a"}},
+        {"action": "create_role", "args": {"name": "Наблюдатель"}},
+    ])
+    assert validate_plan(plan, bot.guild) == []
+    errors = validate_plan(plan, bot.guild, law_article=23)
+    assert len(errors) == 1 and "Статья №23" in errors[0]
 
 
 def test_execute_blocks_guarded_steps_and_reports():

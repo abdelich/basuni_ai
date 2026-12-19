@@ -117,12 +117,13 @@ class CaseAppeal(Base):
 
 
 class Precedent(Base):
-    """Судебный прецедент, опубликованный по решению суда."""
+    """Судебный прецедент (статья в канале прецедентов), опубликованный по решению суда."""
     __tablename__ = "precedents"
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     guild_id = Column(BigInteger, nullable=False, index=True)
-    number = Column(Integer, nullable=False)
+    number = Column(Integer, nullable=False)  # номер статьи (общая нумерация канала)
+    kind = Column(String(16), nullable=True)  # law — статья закона; decision — запись решения суда
     case_id = Column(Integer, nullable=False, index=True)  # ElderCase.id
     outcome = Column(String(32), nullable=True)
     message_id = Column(BigInteger, nullable=True)

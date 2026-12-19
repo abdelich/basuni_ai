@@ -159,16 +159,17 @@ class CourtProcess:
         await log_event(guild_id, self.channel_id or 0, None, None, "court_decision",
                         f"Дело №{n}: {t.outcome}. Голоса: {summary}", {"case_id": case_id}, legitimacy="approved")
         elder_note = "\n_Решение принято с голосом старейшины вместо отсутствующего судьи (срок суда истёк)._" if t.elder_voted else ""
+        if t.outcome in (court_svc.APPROVED, court_svc.REJECTED):
+            article = await self.office.precedents.publish(case, t.outcome, t.votes)
+            elder_note += f"\nПрецедент: **Статья №{article}** в канале судебных прецедентов." if article else ""
         if t.outcome == court_svc.APPROVED:
             await self.post_court_decision(f"**Решение суда по делу №{n}: одобрено.**\nГолоса: {summary}.{elder_note}")
-            await self.office.precedents.publish(case, t.outcome, t.votes)
             if self.settings.on_approved == "send_to_council":
                 await self.office.council.accept_from_elder(case, basis=f"решение суда — одобрено (голоса: {summary}).")
             else:
                 await case_svc.transition(case.id, case_svc.CLOSED, event="closed", details="решение суда опубликовано без исполнения")
         elif t.outcome == court_svc.REJECTED:
             await self.post_court_decision(f"**Решение суда по делу №{n}: отклонено.** Дело закрыто.\nГолоса: {summary}.{elder_note}")
-            await self.office.precedents.publish(case, t.outcome, t.votes)
         else:
             await self.post_court_decision(f"**По делу №{n} судьи разошлись.** Дело возвращено старейшинам.\nГолоса: {summary}.{elder_note}")
             await self.handle_returned_case(guild_id, case_id, case.returned_to_elder_reason or "Судьи разошлись во мнениях.")

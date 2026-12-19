@@ -98,3 +98,28 @@ def test_elder_decides_appeal_with_facts():
         assert decided.decision == "confirm_process"
         assert "по апелляции" in bot.ch("elder_decisions").sent[-1].content
     run_db(body)
+
+
+def test_judge_drafts_law_precedent():
+    import asyncio
+    from types import SimpleNamespace
+
+    from src.office.precedents import Draft
+    from src.roles.judge.bot import JudgeBot
+
+    seen = []
+
+    def make_agent(system, tools, **kw):
+        assert "Секретарь суда" in system and [t.name for t in tools] == ["draft_law"]
+        return ScriptedAgent(tools, {"draft_law": {"title": "Закон о наблюдателях", "provisions": ["Роль выдаёт суд.", ""]}}, seen)
+
+    async def law_text(guild_id):
+        return "ЗАКОН"
+    fake = SimpleNamespace(role_key="judge", make_agent=make_agent, law_text=law_text,
+                           load_prompt=lambda name: (PROMPTS / name).read_text(encoding="utf-8"))
+    case = SimpleNamespace(guild_case_number=4, id=4, guild_id=GUILD_ID, case_type="bill",
+                           initial_content="Законопроект о наблюдателях: 1) роль выдаёт суд")
+    vote = SimpleNamespace(vote="yes", reasoning="ст. 2")
+    draft = asyncio.run(JudgeBot.draft_precedent(fake, "law", case, "approved", [vote], Draft("t", ["x"], "_подпись_")))
+    assert draft == Draft("Закон о наблюдателях", ["Роль выдаёт суд."], "_подпись_")
+    assert "Дело №4" in seen[0][2]

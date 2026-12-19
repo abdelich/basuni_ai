@@ -7,6 +7,7 @@
   канцелярия подсчитывает голоса и выносит решение.
 - При старте и периодически доголосовывает по делам, пропущенным, пока бот был выключен.
 - На упоминание в канале суда отвечает (поясняет позицию по закону).
+- Оформляет прецедент по решению суда (название и пункты статьи) — по конституции прецеденты формирует суд.
 """
 from __future__ import annotations
 
@@ -20,6 +21,7 @@ from src.core.discord_guild import has_role
 from src.core.messaging import send_long
 from src.core.runtime import CASE_SENT_TO_COURT, bus
 from src.core.tools import Tool, build_parameters
+from src.office.precedents import Draft
 from src.roles.base import RoleBot, RoleDeps
 from src.services import cases as case_svc
 from src.services import court as court_svc
@@ -41,6 +43,8 @@ class JudgeBot(RoleBot):
     async def setup_hook(self) -> None:
         await super().setup_hook()
         bus.subscribe(CASE_SENT_TO_COURT, self._on_case_sent)
+        if self.office is not None and self.role_key == "judge":
+            self.office.precedents.set_drafter(self.draft_precedent)
         self.loop.create_task(self._resume_loop())
 
     async def on_ready(self) -> None:
@@ -134,6 +138,54 @@ class JudgeBot(RoleBot):
             logger.exception("ИИ-судья: ошибка рассмотрения дела %s", case_id)
         finally:
             self._busy.discard(case_id)
+
+    async def draft_precedent(self, kind: str, case: Any, outcome: str, votes: list[Any], template: Draft) -> Draft | None:
+        """Название и пункты статьи-прецедента (структурированный вызов). None — оставить шаблон."""
+        result: dict[str, Draft] = {}
+        n = case_svc.case_number(case)
+        reasons = "\n".join(f"— {'за' if v.vote == 'yes' else 'против'}: {(v.reasoning or '').strip()[:500] or 'без обоснования'}"
+                             for v in votes)
+        if kind == "law":
+            async def draft_law(title: str, provisions: list[str]) -> str:
+                points = [str(p).strip() for p in (provisions or []) if str(p).strip()]
+                if not (title or "").strip() or not points:
+                    return "Нужны название и хотя бы одно положение."
+                result["draft"] = Draft(title.strip()[:150], points, template.footer)
+                return "Принято."
+
+            tool = Tool("draft_law", "Название закона и его положения (по одному на пункт).", {
+                "type": "object",
+                "properties": {"title": {"type": "string", "description": "Короткое название закона"},
+                               "provisions": {"type": "array", "items": {"type": "string"},
+                                              "description": "Положения закона без нумерации, по порядку"}},
+                "required": ["title", "provisions"],
+            }, draft_law)
+        else:
+            async def draft_decision(subject: str, position: str) -> str:
+                subject, position = (subject or "").strip(), (position or "").strip()
+                if not subject:
+                    return "Нужен предмет дела."
+                points = list(template.points)
+                if position:
+                    points = [p for p in points if not p.startswith("Обоснование:")] + [f"Правовая позиция суда: {position}"]
+                result["draft"] = Draft(f"Дело №{n}: {subject[:90]}", points, template.footer)
+                return "Принято."
+
+            tool = Tool("draft_decision", "Предмет дела одной фразой и правовая позиция суда.",
+                        build_parameters({"subject": ("string", "Предмет дела, до 80 символов"),
+                                          "position": ("string", "Что решил суд и на каком основании, 1–3 предложения")}),
+                        draft_decision)
+        user = (
+            f"[ ОФОРМИ ПРЕЦЕДЕНТ ]\nДело №{n} — {case_svc.type_label(case.case_type)}. "
+            f"Решение суда: {'одобрено' if outcome == 'approved' else 'отклонено'}.\n"
+            f"Голоса и обоснования:\n{reasons or '—'}\n\nТекст дела:\n{(case.initial_content or '—')[:4000]}\n\n"
+            f"Вызови {tool.name}."
+        )
+        system = self.load_prompt("precedent_drafter.md") or "Оформи решение суда как статью закона сервера."
+        agent = self.make_agent(system, [tool], context_blocks=[await self.law_text(case.guild_id)], max_tool_rounds=1,
+                                name=f"{self.role_key}-precedent")
+        await agent.run([{"role": "user", "content": user}], force_tool=tool.name)
+        return result.get("draft")
 
     async def on_message(self, message: Message) -> None:
         """Упоминание судьи в канале суда — пояснить позицию по закону (без голосования)."""

@@ -20,6 +20,7 @@ from src.core.messaging import send_long
 from src.core.tools import Tool, build_parameters
 from src.roles.council.actions import ACTIONS, ActionEnv, ActionFailed, catalog_text, describe, find_object, lookup_json, resolve_refs, run_action
 from src.roles.council.guard import ExecutionGuard
+from src.services import precedents as precedent_svc
 
 if TYPE_CHECKING:
     from src.roles.council.bot import CouncilBot
@@ -75,12 +76,16 @@ def parse_plan(summary: str, actions: Any) -> Plan:
     return Plan((summary or "").strip(), steps)
 
 
-def validate_plan(plan: Plan, guild: Any) -> list[str]:
-    """Ошибки плана, которые планировщик должен исправить (пустой список — план корректен)."""
+def validate_plan(plan: Plan, guild: Any, law_article: int | None = None) -> list[str]:
+    """Ошибки плана, которые планировщик должен исправить (пустой список — план корректен).
+    law_article — номер статьи закона, которую по этому делу уже опубликовал суд (тогда публиковать нельзя)."""
     errors: list[str] = []
     if len(plan.steps) > MAX_STEPS:
         errors.append(f"слишком много шагов ({len(plan.steps)} > {MAX_STEPS})")
-    if sum(1 for s in plan.steps if s.action == "publish_law_article") > 1:
+    publishes = sum(1 for s in plan.steps if s.action == "publish_law_article")
+    if publishes and law_article:
+        errors.append(f"статья закона по этому делу уже опубликована судом (Статья №{law_article}) — убери publish_law_article")
+    elif publishes > 1:
         errors.append("publish_law_article — не больше одного раза")
     created: dict[str, set[str]] = {"role": set(), "channel": set()}
     for i, step in enumerate(plan.steps, 1):
@@ -122,7 +127,7 @@ class CouncilExecutor:
     def __init__(self, bot: "CouncilBot") -> None:
         self.bot = bot
 
-    def _planner_tools(self, guild: Any, sink: dict[str, Any]) -> list[Tool]:
+    def _planner_tools(self, guild: Any, sink: dict[str, Any], law_article: int | None = None) -> list[Tool]:
         bot = self.bot
 
         async def get_roles_and_members() -> str:
@@ -137,7 +142,7 @@ class CouncilExecutor:
 
         async def submit_execution_plan(summary: str, actions: list[Any] | None = None) -> str:
             plan = parse_plan(summary, actions)
-            errors = validate_plan(plan, guild)
+            errors = validate_plan(plan, guild, law_article)
             sink["plan"], sink["errors"] = plan, errors
             if errors:
                 return "План не принят:\n" + "\n".join(f"— {e}" for e in errors)
@@ -177,13 +182,17 @@ class CouncilExecutor:
         system = (bot.load_prompt("council_executor.md") or "Составь план исполнения решения совета.") + \
             "\n\n## Каталог действий\n" + catalog_text()
         sink: dict[str, Any] = {}
-        agent = bot.make_agent(system, self._planner_tools(guild, sink), context_blocks=[],
+        law = await precedent_svc.law_for_case(elder_case.id) if elder_case else None
+        law_article = law.number if law else None
+        agent = bot.make_agent(system, self._planner_tools(guild, sink, law_article), context_blocks=[],
                                max_tool_rounds=bot.config.council_settings().planner_max_rounds, name=f"{bot.role_key}-planner")
         petitioner = f"Обратившийся (подал запрос, НЕ цель действий): <@{elder_case.author_id}>.\n" if elder_case else ""
         user = (
             f"ИСПОЛНИ РЕШЕНИЕ СОВЕТА — ДЕЛО СОВЕТА №{case.id}.\n{petitioner}"
             f"ТЕКСТ РЕШЕНИЯ:\n\"\"\"\n{(case.content or '')[:5000]}\n\"\"\"\n\n"
-            "Уточни факты справочными инструментами и сдай план через submit_execution_plan."
+            + (f"Статья закона по этому делу УЖЕ опубликована судом (Статья №{law_article}) — publish_law_article не вызывай; "
+               "исполни только остальное (например, create_role, если закон создаёт роль).\n\n" if law_article else "")
+            + "Уточни факты справочными инструментами и сдай план через submit_execution_plan."
         )
         messages = [{"role": "user", "content": user}]
         await agent.run(messages, finish_tool="submit_execution_plan")
