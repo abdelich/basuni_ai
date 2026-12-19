@@ -8,7 +8,7 @@ import random
 import re
 from typing import TYPE_CHECKING, Any
 
-from src.core.agent import AgentResult
+from src.core.agent import AgentResult, ModelUnavailable
 from src.core.conversation_memory import (
     load_all_branch_summaries,
     load_branch_summary,
@@ -179,11 +179,15 @@ async def handle_inbox_message(bot: "ElderBot", message: Any) -> None:
                                "исправь ответ гражданину.",
                 }])
                 result = AgentResult(reply=fix.reply, calls=result.calls + fix.calls, ok=fix.ok)
-        except Exception as e:
+        except ModelUnavailable as e:
+            logger.error("Старейшина не может ответить: %s", e)
+            reply = ("Сейчас не могу ответить: у государства закончился бюджет на модель (баланс OpenAI). "
+                     "Обращение не принято — повтори, когда администратор пополнит счёт."
+                     if e.reason == "quota" else "Сейчас слишком много запросов к модели. Подожди минуту и повтори.")
+            result = AgentResult(reply=reply, ok=False)
+        except Exception:
             logger.exception("Ошибка агента старейшины")
             result = AgentResult(reply="Не получилось обработать обращение (ошибка модели). Повтори чуть позже.", ok=False)
-            if "429" in str(e):
-                result.reply = "Сейчас слишком много запросов к модели. Подожди минуту и повтори."
 
     reply, context_line = split_context_line(result.reply or "")
     if context_line:

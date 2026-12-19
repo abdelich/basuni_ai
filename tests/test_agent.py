@@ -118,3 +118,25 @@ def test_finish_tool_forced_on_last_round():
     agent = Agent("S", [make_tool([])], client=client, model="m", max_tool_rounds=1)
     asyncio.run(agent.run([{"role": "user", "content": "x"}], finish_tool="cast_vote"))
     assert client.requests[0]["tool_choice"] == {"type": "function", "function": {"name": "cast_vote"}}
+
+
+def test_quota_exhausted_fails_fast_without_retries():
+    import httpx2 as httpx
+    import pytest
+    from openai import RateLimitError
+
+    from src.core.agent import ModelUnavailable
+
+    calls = []
+
+    async def create(**kwargs):
+        calls.append(kwargs)
+        response = httpx.Response(429, request=httpx.Request("POST", "https://api.openai.com/v1/chat/completions"))
+        raise RateLimitError("You have no credits remaining", response=response,
+                             body={"code": "insufficient_quota", "message": "no credits"})
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    agent = Agent("S", [], client=client, model="m")
+    with pytest.raises(ModelUnavailable) as info:
+        asyncio.run(agent.run([{"role": "user", "content": "x"}]))
+    assert info.value.reason == "quota" and len(calls) == 1  # без повторов

@@ -10,6 +10,7 @@ import logging
 from pathlib import Path
 
 from src.core.config import load_config
+from src.core.agent import check_model_access
 from src.core.db import async_init_db, get_db, init_db
 from src.office import Office
 from src.roles import ROLE_REGISTRY, load_all_roles
@@ -52,6 +53,11 @@ async def _start_bot(role_key: str, bot: RoleBot, token: str) -> None:
 
 async def _run_bots(config) -> None:
     await async_init_db()
+    problem = await check_model_access(config.openai_api_key, config.openai_model, config.openai_base_url)
+    if problem:
+        logger.error("ПРОВЕРКА МОДЕЛИ: %s Боты запустятся, но отвечать не смогут.", problem)
+    else:
+        logger.info("Проверка модели: %s отвечает.", config.openai_model)
     prompts_dir = Path(__file__).resolve().parents[2] / "prompts"
     office = Office(config)
     deps = RoleDeps(config=config, db_session_factory=get_db, prompts_dir=prompts_dir, openai_api_key=config.openai_api_key,

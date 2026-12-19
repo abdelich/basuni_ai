@@ -26,13 +26,31 @@ Message = dict[str, Any]
 _clients: dict[tuple[str, str | None], Any] = {}
 
 
+class ModelUnavailable(RuntimeError):
+    """Модель недоступна. reason: quota — закончился баланс API (повторы бесполезны); busy — лимит запросов или сеть."""
+
+    def __init__(self, reason: str, message: str) -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
+QUOTA_MESSAGE = ("На счёте OpenAI закончились средства (insufficient_quota). Пополните баланс: "
+                 "https://platform.openai.com/settings/organization/billing/")
+
+
+def is_quota_error(error: Any) -> bool:
+    """429 из-за пустого баланса (а не из-за частоты запросов) — повторять бесполезно."""
+    code = getattr(error, "code", None)
+    return code in ("insufficient_quota", "credit_balance_exhausted") or "insufficient_quota" in str(error)
+
+
 def _get_client(api_key: str, base_url: str | None) -> Any:
     """Один AsyncOpenAI на пару (ключ, base_url) — переиспользуем соединения."""
     key = (api_key, base_url)
     client = _clients.get(key)
     if client is None:
         from openai import AsyncOpenAI
-        kwargs: dict[str, Any] = {"api_key": api_key}
+        kwargs: dict[str, Any] = {"api_key": api_key, "max_retries": 0}  # повторы — в Agent._create
         if base_url:
             kwargs["base_url"] = base_url
         client = AsyncOpenAI(**kwargs)
@@ -128,6 +146,9 @@ class Agent:
             try:
                 return await client.chat.completions.create(**kwargs)
             except RateLimitError as e:  # type: ignore[misc]
+                if is_quota_error(e):
+                    logger.error("[%s] %s", self.name, QUOTA_MESSAGE)
+                    raise ModelUnavailable("quota", QUOTA_MESSAGE) from e
                 wait = _parse_retry_after(str(e)) or min(2 ** attempt, 30)
                 logger.warning("[%s] Rate limit (429), повтор %d/%d через %.1fs", self.name, attempt + 1, max_retries, wait)
                 await asyncio.sleep(wait)
@@ -141,7 +162,7 @@ class Agent:
                     kwargs = {**kwargs, "model": FALLBACK_MODEL}
                     continue
                 raise
-        raise RuntimeError("Модель не ответила после повторных попыток (лимит запросов или сеть).")
+        raise ModelUnavailable("busy", "Модель не ответила после повторных попыток (лимит запросов или сеть).")
 
     def _api_messages(self, messages: list[Message]) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = [{"role": "system", "content": self.system_prompt}]
@@ -277,3 +298,17 @@ class Agent:
             self.name, self.model, result.prompt_tokens, result.cached_tokens, result.completion_tokens,
             result.tools_called or "—",
         )
+
+
+async def check_model_access(api_key: str | None, model: str, base_url: str | None = None) -> str | None:
+    """Проверка при запуске (один короткий запрос): None — модель доступна, иначе понятная причина."""
+    if not api_key:
+        return "OPENAI_API_KEY не задан — боты не смогут отвечать."
+    try:
+        await _get_client(api_key, base_url).chat.completions.create(
+            model=model, messages=[{"role": "user", "content": "Ответь: ok"}])  # без max_tokens: новые модели его не принимают
+    except Exception as e:
+        if is_quota_error(e):
+            return QUOTA_MESSAGE
+        return f"Модель {model} недоступна: {type(e).__name__}: {str(e)[:200]}"
+    return None
