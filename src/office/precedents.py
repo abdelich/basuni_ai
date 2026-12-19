@@ -33,6 +33,7 @@ logger = logging.getLogger("basuni.office.precedents")
 SCAN_LIMIT = 200
 _PROVISION_RE = re.compile(r"^\s*(\d{1,2})\s*[).]\s*(.+)$")
 _INLINE_PROVISION_RE = re.compile(r"(?:^|\s)(\d{1,2})\s*\)\s*")
+_BULLET_RE = re.compile(r"^\s*[-•*—–]\s+(.+)$")
 
 
 @dataclass
@@ -85,7 +86,32 @@ def split_provisions(text: str) -> tuple[str, list[str]]:
         if len(parts) >= 3:
             preamble = [parts[0]]
             points = [p.strip(" ;,.") for p in parts[2::2] if p.strip(" ;,.")]
+    if not points:
+        head, points = _unnumbered_provisions(lines)
+        if points:
+            preamble = [head]
     return " ".join(p for p in preamble if p).strip(" :;-"), points
+
+
+def _unnumbered_provisions(lines: list[str]) -> tuple[str, list[str]]:
+    """Положения без номеров: список «- …» или «Законопроект о X:» и дальше по строке на положение.
+    При копировании из Discord и редакторов номера списка часто теряются. Абзац без заголовка с двоеточием —
+    не положения: «Законопроект о лишении роли у X» с пояснением остаётся записью решения."""
+    rows = [line.strip() for line in lines if line.strip()]
+    first_bullet = next((i for i, row in enumerate(rows) if _BULLET_RE.match(row)), None)
+    if first_bullet is not None:
+        points: list[str] = []
+        for row in rows[first_bullet:]:
+            m = _BULLET_RE.match(row)
+            if m:
+                points.append(m.group(1).strip())
+            else:
+                points[-1] += " " + row
+        if len(points) >= 2:
+            return " ".join(rows[:first_bullet]), points
+    if len(rows) >= 3 and rows[0].endswith(":"):
+        return rows[0], rows[1:]
+    return "", []
 
 
 def _short(text: str | None, limit: int) -> str:

@@ -321,3 +321,190 @@ def test_process_question_gets_route_and_refusal_forces_answer():
         assert client.requests[2]["tool_choice"] == {"type": "function", "function": {"name": "answer"}}
         assert bot.ch("elder_inbox").sent[-1].content == "Анна — судья."
     run_db(body)
+
+
+def test_questions_about_judges_and_votes_are_recognized():
+    from src.roles.elder.logic import asks_about_news
+    assert asks_about_roles("кто остальные судьи ?")
+    for text in ("хули дело на месте стоит ?", "звони судьям которые не проголосовали", "какие еще не проголосовали ?",
+                 "а кто не проголосовал ?", "какие дела сейчас в процессе ?"):
+        assert asks_about_news(text), text
+
+
+def test_role_name_query_returns_role_holders():
+    async def body():
+        _, bots = make_office()
+        bot = bots["elder"]
+        bot.guild.add_member(80, "судья робот 1", (ROLE["judge"],), bot=True)
+        ctx = AgentContext(guild_id=GUILD_ID, channel_ids={}, bot=bot, db_session_factory=get_db,
+                           extra={"mode": "inbox", "author_id": 3, "message_content": "кто остальные судьи"})
+        tools = {t.name: t for t in make_elder_tools(ctx, mode="inbox")}
+        data = json.loads(await tools["get_member_roles"].execute(member_query="судьи"))
+        assert set(data["holders"]["Судья"]) == {"Судья Анна", "Судья Борис", "судья робот 1 [бот]"}
+    run_db(body)
+
+
+def test_situation_names_waiting_judges_and_elder_reminds_them():
+    async def body():
+        office, bots = make_office()
+        bot = bots["elder"]
+        case = await case_svc.create_case(GUILD_ID, 3, CH["elder_inbox"], None, "Убрать бота музыки из КГБ",
+                                          "civil_initiative", decision="referendum_approved", reasoning="ст. 19")
+        await office.court.send_to_court(case, actor_id=4242)
+        from src.services import court as court_svc
+        assert await court_svc.record_vote(GUILD_ID, case.id, 1, "yes")
+        text = await situation_block(bot, GUILD_ID, LAW)
+        assert "Судья Анна — за" in text and "ещё не голосовали: Судья Борис" in text
+
+        ctx = AgentContext(guild_id=GUILD_ID, channel_ids={}, bot=bot, db_session_factory=get_db, extra={
+            "mode": "inbox", "author_id": 3, "channel_id": CH["elder_inbox"], "message_id": 9, "message_content": "звони судьям"})
+        tools = {t.name: t for t in make_elder_tools(ctx, mode="inbox")}
+        n = str(case_svc.case_number(case))
+        result = await tools["remind_judges"].execute(case_number=n)
+        assert "Судья Борис" in result and "Судья Анна" not in result
+        post = bot.ch("court_inbox").sent[-1].content
+        assert "Напоминание по делу" in post and "<@2>" in post and "<@1>" not in post.split("Ждём голос:")[1] and "<@3>" in post
+        assert "уже напоминали" in await tools["remind_judges"].execute(case_number=n)
+    run_db(body)
+
+
+def test_lookup_limit_forces_answer_right_after_the_last_allowed_lookup():
+    async def body():
+        client = _Client([_resp(_call("get_case", {"case_number": "1"}, "a")), _answer("Дел в работе нет.")])
+        bot = _inbox_bot(client)
+        await handle_inbox_message(bot, FakeMessage("хули дело на месте стоит ?", bot.guild.get_member(3), bot.ch("elder_inbox")))
+        assert len(client.requests) == 2
+        assert client.requests[1]["tool_choice"] == {"type": "function", "function": {"name": "answer"}}
+        names = {t["function"]["name"] for t in client.requests[0]["tools"]}
+        assert "list_cases_in_court" not in names and "remind_judges" not in names  # не просили поторопить
+        assert any("Кто из судей не голосовал" in (m.get("content") or "") for m in client.requests[0]["messages"] if m["role"] == "user")
+    run_db(body)
+
+
+def test_reminder_only_when_citizen_asks():
+    from src.roles.elder.logic import asks_to_remind
+    assert asks_to_remind("звони судьям которые не проголосовали")
+    assert asks_to_remind("давай", "Не голосовали Камаро и Борис. Напомнить судьям?")
+    assert not asks_to_remind("хули дело на месте стоит ?")
+    assert not asks_to_remind("давай", "Дело №1 в суде.")
+
+    async def body():
+        office, bots = make_office()
+        bot = bots["elder"]
+        case = await case_svc.create_case(GUILD_ID, 3, CH["elder_inbox"], None, "Суть дела", "civil_initiative",
+                                          decision="referendum_approved", reasoning="ст. 19")
+        await office.court.send_to_court(case, actor_id=4242)
+        sent_before = len(bot.ch("court_inbox").sent)
+        ctx = AgentContext(guild_id=GUILD_ID, channel_ids={}, bot=bot, db_session_factory=get_db, extra={
+            "mode": "inbox", "author_id": 3, "channel_id": CH["elder_inbox"], "message_id": 9,
+            "message_content": "хули дело на месте стоит ?", "last_reply": ""})
+        tools = {t.name: t for t in make_elder_tools(ctx, mode="inbox")}
+        assert "не просил" in await tools["remind_judges"].execute(case_number=str(case_svc.case_number(case)))
+        assert len(bot.ch("court_inbox").sent) == sent_before
+    run_db(body)
+
+
+# ---------- законы публикует суд; статья целиком — из закона кодом ----------
+
+LAW16 = LAW.replace(
+    "🛂 СТАТЬЯ 14.",
+    "(опубликовано 20.02.2026)\n🕵️ СТАТЬЯ 16. КГБ\n    1) КГБ выполняет поручения прокуратуры.\n"
+    "    7) **КГБистом может быть только гражданин с ПМЖ.**\n\n🛂 СТАТЬЯ 14.",
+)
+KGB_REPLY = "Да, о КГБ есть статья. В статье 16 описаны его функции, включая поручения прокуратуры."
+
+
+def test_full_article_text_is_found_by_code():
+    from src.core.law_index import quote_articles
+    from src.roles.elder.logic import article_refs, requested_articles, wants_full_text
+    assert all(wants_full_text(t) for t in ("полностью пришли", "скинь ст. 7 целиком", "покажи статью о кгб", "целиком"))
+    assert not any(wants_full_text(t) for t in ("полностью согласен со статьёй 7", "а о кгб есть статья ?"))
+    assert article_refs("статьи 2.11 и 5.3, ст. 6.6 и Статья №23") == [2, 5, 6, 23]
+
+    found = requested_articles("полностью пришли", KGB_REPLY, LAW16)  # статья из прошлого ответа
+    assert [a.number for a in found] == [16] and "КГБистом" in found[0].text and found[0].published == "20.02.2026"
+    assert "опубликовано" not in find_articles(LAW16, 7)[0].text  # метка следующего сообщения не попадает в статью 7
+    assert [a.number for a in requested_articles("пришли статью о кгб полностью", "", LAW16)] == [16]
+    assert [a.number for a in requested_articles("скинь ст. 7 целиком", KGB_REPLY, LAW16)] == [7]
+    # в прошлом ответе номера нет — статья по теме прошлого вопроса; не о законе — не угадываем
+    no_number = "Да, о КГБ есть статья. Вот основные моменты: разведка, поручения прокуратуры."
+    assert [a.number for a in requested_articles("полностью пришли", no_number, LAW16, "а о кгб есть статья ?")] == [16]
+    assert requested_articles("полностью пришли", no_number, LAW16, "что думаешь о кгб") == []
+    # о деле или законопроекте — решает модель
+    assert requested_articles("пришли законопроект полностью", KGB_REPLY, LAW16) == []
+    assert requested_articles("полностью пришли", "Законопроект №3 в суде, ст. 4.4.", LAW16) == []
+
+    twice = find_articles(LAW16, 7) * 2
+    assert quote_articles(twice).startswith("В законе несколько статей с номером 7")
+
+
+def test_inbox_sends_full_article_without_model():
+    from src.core.conversation_memory import load_recent_messages, save_message
+
+    async def body():
+        client = _Client([])  # модель не вызывается
+        bot = _inbox_bot(client)
+
+        async def law_text(gid):
+            return LAW16
+        bot.law_text = law_text
+        await save_message(bot.role_key, GUILD_ID, CH["elder_inbox"], None, None, 1, 3, "Гражданин", "user", "а о кгб есть статья ?")
+        await save_message(bot.role_key, GUILD_ID, CH["elder_inbox"], None, None, None, 3, None, "assistant", KGB_REPLY)
+        await handle_inbox_message(bot, FakeMessage("полностью пришли", bot.guild.get_member(3), bot.ch("elder_inbox")))
+        assert not client.requests
+        sent = bot.ch("elder_inbox").sent[-1].content
+        assert sent.startswith("🕵️ СТАТЬЯ 16. КГБ") and "КГБистом" in sent and "20.02.2026" in sent
+        history = await load_recent_messages(bot.role_key, GUILD_ID, CH["elder_inbox"], None, limit=5, author_id=3)
+        assert "ст. 16 «КГБ»" in history[-1]["content"]  # в памяти ссылка, а не весь текст
+    run_db(body)
+
+
+def test_elder_does_not_promise_to_publish_laws():
+    from src.office.route import route_block
+    assert "опубликовать" in action_mismatch("Да, если законопроект примут, я опубликую его как новый прецедент.", {})
+    assert "опубликовать" in action_mismatch("Внесу это в закон сразу после суда.", {})
+    for ok in ("Если суд одобрит, суд сам опубликует его статьёй закона.", "Я не опубликую закон — это делает суд.",
+               "Опубликую решение, ссылаясь на статью 7.", "По закону я опубликую решение в канале решений.",
+               "Решение станет прецедентом автоматически."):
+        assert action_mismatch(ok, {}) is None, ok
+    assert "Старейшина законы и прецеденты не пишет и не публикует" in route_block(make_config())
+
+
+def test_situation_says_whether_bill_becomes_a_law_article():
+    async def body():
+        office, bots = make_office()
+        bot = bots["elder"]
+        bill = await case_svc.create_case(GUILD_ID, 3, CH["elder_inbox"], None,
+                                          "Законопроект о порядке дел:\nСуд решает единогласно.\nСовет голосует.",
+                                          "bill", decision="referendum_approved", reasoning="ст. 19")
+        await office.court.send_to_court(bill, actor_id=4242)
+        bare = await case_svc.create_case(GUILD_ID, 4, CH["elder_inbox"], None, "Законопроект — лишить роли кгб бота",
+                                          "bill", decision="referendum_approved", reasoning="ст. 19")
+        await office.court.send_to_court(bare, actor_id=4242)
+        text = await situation_block(bot, GUILD_ID, LAW)
+        assert "суд сам опубликует его статьёй закона (2 пункта)" in text
+        assert "Пунктов в нём нет" in text
+    run_db(body)
+
+
+def test_law_question_gets_articles_on_topic_and_no_lookups():
+    from src.core.law_index import find_by_title
+    from src.roles.elder.logic import asks_about_law
+    assert asks_about_law("а о кгб есть статья ?") and asks_about_law("по какой статье выдают ВНЖ?")
+    assert not asks_about_law("хули дело на месте стоит ?") and not asks_about_law("есть ли статья по делу №3?")
+    hints = build_hints("а о кгб есть статья ?", [], law=LAW16)
+    assert any("ст. 16 «КГБ»" in h and "справки не нужны" in h for h in hints)
+    roles = "=== x ===\n**Статья №20. Закон о создании роли Z**\n1) …\n**Статья №21. Создание роли DJ**\n1) …"
+    assert [a.number for a in find_by_title(roles, ["роли", "z"])] == [20]  # больше совпавших слов — не DJ
+
+    async def body():
+        client = _Client([_answer("Да, ст. 16 «КГБ».")])
+        bot = _inbox_bot(client)
+
+        async def law_text(gid):
+            return LAW16
+        bot.law_text = law_text
+        await handle_inbox_message(bot, FakeMessage("а о кгб есть статья ?", bot.guild.get_member(3), bot.ch("elder_inbox")))
+        names = {t["function"]["name"] for t in client.requests[0]["tools"]}
+        assert "get_case" not in names and "list_cases" not in names and "answer" in names
+    run_db(body)

@@ -285,23 +285,34 @@ class CourtProcess:
             last = as_utc(case.last_reminder_at) or as_utc(case.sent_to_court_at)
             if last and now - last < interval:
                 continue
-            votes = await court_svc.get_votes(case.id)
-            voted = {v.judge_id for v in votes}
-            waiting = [j for j in judges if j.id not in voted]
-            if not waiting or len(votes) >= self.settings.judges_required:
-                continue
-            n = case_svc.case_number(case)
-            link = self.jump_url(guild_id, case.court_message_id)
-            gist = (case.initial_content or "—").strip()
-            gist = gist[:250] + ("…" if len(gist) > 250 else "")
-            text = (
-                f"**Напоминание по делу №{n}** ({case_svc.deadline_text(case, now)}). Суть: {gist}\n"
-                f"Уже проголосовали: {await self.vote_summary(guild, votes) if votes else 'никто'}.\n"
-                f"Ждём голос: {' '.join(f'<@{j.id}>' for j in waiting)}. "
-                f"Ответьте на сообщение с делом{(' ' + link) if link else ''}: «за» или «против»."
-            )
-            await self.office.gateway.send("court", self.channel_id, text)
-            await case_svc.update_case(case.id, last_reminder_at=now)
+            await self.remind_case(guild, case, now=now)
+
+    async def waiting_judges(self, guild: Any, case: ElderCase) -> list[Any]:
+        """Судьи-люди, которые ещё не проголосовали по делу."""
+        voted = {v.judge_id for v in await court_svc.get_votes(case.id)}
+        return [j for j in self.human_members_with_role(guild, "judge") if j.id not in voted]
+
+    async def remind_case(self, guild: Any, case: ElderCase, *, now: Any = None, asked_by: int | None = None) -> list[Any]:
+        """Напомнить судьям, которые не проголосовали, — с упоминанием. Возвращает, кому напомнили."""
+        now = now or utcnow()
+        votes = await court_svc.get_votes(case.id)
+        waiting = await self.waiting_judges(guild, case)
+        if not waiting or len(votes) >= self.settings.judges_required or not self.channel_id:
+            return []
+        n = case_svc.case_number(case)
+        link = self.jump_url(guild.id, case.court_message_id)
+        gist = (case.initial_content or "—").strip()
+        gist = gist[:250] + ("…" if len(gist) > 250 else "")
+        text = (
+            f"**Напоминание по делу №{n}** ({case_svc.deadline_text(case, now)})"
+            + (f", просит <@{asked_by}>" if asked_by else "") + f". Суть: {gist}\n"
+            f"Уже проголосовали: {await self.vote_summary(guild, votes) if votes else 'никто'}.\n"
+            f"Ждём голос: {' '.join(f'<@{j.id}>' for j in waiting)}. "
+            f"Ответьте на сообщение с делом{(' ' + link) if link else ''}: «за» или «против»."
+        )
+        await self.office.gateway.send("court", self.channel_id, text)
+        await case_svc.update_case(case.id, last_reminder_at=now)
+        return waiting
 
     # --- Голоса живых судей в канале суда ---
     async def _case_for_vote(self, message: Any, guild_id: int) -> ElderCase | None:

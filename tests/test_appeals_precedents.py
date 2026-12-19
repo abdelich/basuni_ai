@@ -129,6 +129,24 @@ def test_split_provisions():
     assert split_provisions("Закон о роли X:\n1) первое\n2) второе\nпродолжение") == ("Закон о роли X", ["первое", "второе продолжение"])
     assert split_provisions("Законопроект о роли Z: 1) раз; 2) два.") == ("Законопроект о роли Z", ["раз", "два"])
     assert split_provisions("просто текст без пунктов") == ("просто текст без пунктов", [])
+    # номера списка потерялись при копировании: заголовок с двоеточием, дальше по строке на положение
+    bill = "Законопроект о порядке дел:\n\nСуд решает единогласно.\nСовет голосует.\nАпелляция — 72 часа."
+    assert split_provisions(bill) == ("Законопроект о порядке дел", ["Суд решает единогласно.", "Совет голосует.", "Апелляция — 72 часа."])
+    assert split_provisions("Закон о роли X\n- раз\n- два\n  продолжение") == ("Закон о роли X", ["раз", "два продолжение"])
+    # заголовок без двоеточия и пояснение — не положения (решение по конкретному делу)
+    assert split_provisions("Законопроект о лишении роли у X\nпотому что он нарушил ст. 16\nи вообще")[1] == []
+
+
+def test_bill_without_numbers_is_published_as_law_article():
+    async def body():
+        office, bots = make_office()
+        channel = bots["elder"].ch("law_judicial_precedents")
+        case = await decided_case(text="Законопроект о порядке дел:\nСуд решает единогласно.\nСовет голосует.")
+        assert await office.precedents.publish(case, court_svc.APPROVED, await court_svc.get_votes(case.id))
+        text = channel.sent[-1].content
+        assert "1) Суд решает единогласно." in text and "2) Совет голосует." in text
+        assert (await precedent_svc.for_case(GUILD_ID, case.id)).kind == precedent_svc.LAW
+    run_db(body)
 
 
 def test_decision_precedent_format_and_numbering():

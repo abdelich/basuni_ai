@@ -18,16 +18,21 @@ from src.core.conversation_memory import (
     save_message,
 )
 from src.core.discord_guild import author_block, get_server_brief, has_role, resolve_member, roles_digest
+from src.core.law_index import quote_articles
 from src.core.messaging import send_long
 from src.core.tools import Tool, build_parameters
 from src.office.route import route_block
 from src.office.situation import situation_block
 from src.roles.elder.logic import (
+    asks_about_law,
     asks_about_news,
     asks_about_process,
     asks_about_roles,
+    asks_to_remind,
     is_emoji_only,
+    law_topic_articles,
     looks_like_petition,
+    requested_articles,
     resolve_choice,
     same_question,
     same_reply,
@@ -55,6 +60,14 @@ _CLAIMS_TRANSFER_RE = re.compile(
 _CLAIMS_REJECT_RE = re.compile(r"^\W*(отклонен[оа]?|отклоняю)\b", re.IGNORECASE)  # вердикт в начале ответа
 _CLAIMS_VNJ_RE = re.compile(r"(?<!не )(выдал|выдан|выдаю)[^.!?\n]{0,30}\bвнж|\bвнж\b(?! не)[^.!?\n]{0,20}(?<!не )\bвыдан",
                             re.IGNORECASE)
+# «я опубликую его как прецедент», «внесу в закон»: законы и прецеденты публикует суд, не старейшина
+_PUBLISH_VERBS = r"опубликую|размещу|выложу|издам"
+_PROMISES_LAW_RE = re.compile(
+    rf"(?<!не )\b({_PUBLISH_VERBS})\b[^.!?\n]{{0,40}}(?<!на )(?<!по )(?<!в )(?<!со )\b(закон[аеу]?|прецедент[аеу]?|стать[юя])\b"
+    rf"|(?<!не )\bвнесу\b[^.!?\n]{{0,30}}\bв\s+закон|(?<!не )\b(напишу|составлю)\s+(новый\s+|этот\s+)?(закон|прецедент)"
+    rf"|\b(законопроект\w*|закон|прецедент)\b[^.!?\n]{{0,40}}\bя\s+(?!не\b)({_PUBLISH_VERBS})\b",
+    re.IGNORECASE,
+)
 ANSWER_KINDS = ("reply", "insult_only", "not_for_me")
 # Справки: каждая — ещё один полный запрос к модели со всем контекстом. Больше MAX_INFO_CALLS за ход — отказ.
 # kind=insult_only — только если модель сама поняла сообщение как оскорбление, а не как просьбу или вопрос
@@ -114,6 +127,10 @@ def action_mismatch(reply: str, state: dict[str, Any], content: str = "") -> str
                 "в суд и только по формальному основанию со статьёй. Если оснований нет — ответь гражданину по существу.")
     if not state.get("vnj_done") and "внж" in content.lower() and _CLAIMS_VNJ_RE.search(reply):
         return "Ты написал, что ВНЖ выдан, но grant_vnj не вызван — роль не выдана. Исправь ответ." + _PAST_NOTE
+    if not done and _PROMISES_LAW_RE.search(reply):
+        return ("Ты пообещал сам опубликовать или написать закон/прецедент. Старейшина этого не делает: после решения суда "
+                "прецедент — следующую «Статья №N» в канале судебных прецедентов — публикует код суда, текст оформляет "
+                "ИИ-судья; одобренный законопроект с пунктами становится статьёй закона. Исправь ответ.")
     return None
 
 
@@ -124,12 +141,14 @@ def limit_info_tools(tools: list[Tool], state: dict[str, Any], limit: int = MAX_
     out: list[Tool] = []
     for tool in tools:
         if tool.name in INBOX_HIDDEN_TOOLS or tool.name in hide:
-            continue
+            continue  # скрытые и действия, о которых не просили
         if tool.name in INFO_TOOLS:
             def capped(_fn=tool.execute, _name=tool.name):
                 async def run(**kwargs: Any) -> str:
                     state["info_calls"] = state.get("info_calls", 0) + 1
                     seen = state.setdefault("info_seen", set())
+                    if state["info_calls"] >= limit:
+                        state["info_refused"] = True  # лимит исчерпан — следующим раундом сразу ответ
                     if state["info_calls"] > limit or (_name in ONCE_PER_TURN and _name in seen):
                         state["info_refused"] = True
                         return ("Справок достаточно. Роли и люди — в [ СЕРВЕР ], дела — в [ ЧТО ПРОИСХОДИТ ]. "
@@ -177,7 +196,7 @@ def addressed_to_someone_else(message: Any, bot: Any) -> bool:
 
 
 def build_hints(content: str, history: list[dict[str, Any]], roles_list: str = "", situation: str = "",
-                route: str = "") -> list[str]:
+                route: str = "", law: str = "") -> list[str]:
     """Подсказки модели, которые код вычисляет сам (дёшево и надёжно)."""
     hints: list[str] = []
     last_reply = next((m.get("content") or "" for m in reversed(history) if m.get("role") == "assistant"), "")
@@ -202,7 +221,17 @@ def build_hints(content: str, history: list[dict[str, Any]], roles_list: str = "
         hints.append("Подсказка: вопрос о пути дела — отвечай по этому описанию системы, а не по общим словам закона "
                      "(совет голосует и может отказать):\n" + route)
     if situation and asks_about_news(content):
-        hints.append("Подсказка: вопрос о том, что происходит, — ответь по этой сводке (справки не нужны):\n" + situation)
+        hints.append("Подсказка: вопрос о делах и о том, что происходит, — ответь по этой сводке (справки не нужны). "
+                     "Кто из судей не голосовал — там же.\n" + situation)
+    if asks_to_remind(content, last_reply):
+        hints.append("Подсказка: просят поторопить судей — remind_judges(N) по делам в суде, где голосуют не все.")
+    if law and asks_about_law(content):
+        found = law_topic_articles(content, law)
+        hints.append("Подсказка: вопрос о законе — ответ в блоке «ЗАКОН И ПРЕЦЕДЕНТЫ СЕРВЕРА», справки не нужны."
+                     + (" По теме в законе: " + "; ".join(f"ст. {a.number} «{a.title[:80]}»" for a in found)
+                        + ". Назови номер статьи и перескажи суть по пунктам; полный текст код пришлёт, если попросят "
+                          "«полностью»." if found else
+                        " Статьи с таким названием нет — поищи норму в тексте статей; если её нет, так и скажи."))
     if "внж" in low and any(w in low for w in ("выда", "дай", "дать", "получ")):
         hints.append("Подсказка: просят выдать ВНЖ — проверь, есть ли в законе статья, дающая это право старейшинам, и её условия; "
                      "если есть — grant_vnj, если нет — объясни, кто выдаёт ВНЖ по закону.")
@@ -278,8 +307,23 @@ async def handle_inbox_message(bot: "ElderBot", message: Any) -> None:
     other_branches = await load_all_branch_summaries(bot.role_key, guild.id, limit=8, channel_names=channel_names)
     awaiting = [case_svc.case_number(c) for c in await case_svc.cases_awaiting_elder(guild.id)]
 
-    who, _ = author_block(member, author_name, message.author.id)
+    last_reply = next((m.get("content") or "" for m in reversed(history) if m.get("role") == "assistant"), "")
     law = await bot.law_text(guild.id)
+
+    # «Пришли статью целиком» — дословный текст из закона кодом: без пересказа и без запроса к модели
+    last_question = next((m.get("content") or "" for m in reversed(history) if m.get("role") == "user"), "")
+    articles = requested_articles(content, last_reply, law, last_question)
+    if articles:
+        labels = ", ".join(f"ст. {a.number} «{a.title[:60]}»" for a in articles)
+        logger.info("Старейшина: прислал из закона полный текст — %s (без модели)", labels)
+        try:
+            await send_long(message.channel, quote_articles(articles), reference=message)
+        except Exception:
+            logger.exception("Не удалось отправить текст статьи")
+        await remember(f"[Прислал из закона полный текст: {labels}]", branch_case_id)  # в памяти — ссылка, не весь текст
+        return
+
+    who, _ = author_block(member, author_name, message.author.id)
     brief = get_server_brief(bot, guild.id, cfg)
     situation = await situation_block(bot, guild.id, law)
     roles_list = roles_digest(guild, cfg, content) if asks_about_roles(content) else ""
@@ -288,7 +332,7 @@ async def handle_inbox_message(bot: "ElderBot", message: Any) -> None:
         build_memory_block(author_name, message.author.id, branch_summary,
                            case_svc.case_number(branch_case) if branch_case else None, other_branches, awaiting),
         who,
-        *build_hints(content, history, roles_list, situation, route_block(cfg)),
+        *build_hints(content, history, roles_list, situation, route_block(cfg), law),
         f"Сообщение: {content}",
     ]
     user_turn = {"role": "user", "content": "\n".join(parts)}
@@ -303,6 +347,7 @@ async def handle_inbox_message(bot: "ElderBot", message: Any) -> None:
         "message_content": content,
         "current_case_id": branch_case_id,
         "author_has_pmj": True,  # без ПМЖ обращение отклонено выше
+        "last_reply": last_reply,
     })
     box: dict[str, Any] = {}
     state = ctx.extra.setdefault("state", {})
@@ -310,12 +355,16 @@ async def handle_inbox_message(bot: "ElderBot", message: Any) -> None:
     if roles_list:  # выписка ролей уже в сообщении
         hide |= {"get_member_roles", "get_channels", "get_channel_content", "get_court_report"}
     if asks_about_news(content):  # сводка уже в сообщении
-        hide |= {"list_cases", "list_cases_in_court", "list_cases_awaiting_elder"}
-    tools = limit_info_tools(make_elder_tools(ctx, mode="inbox"), state, hide=hide) + [make_answer_tool(box)]
+        hide |= {"list_cases", "list_cases_in_court", "list_cases_awaiting_elder", "get_court_report"}
+    if asks_about_law(content):  # закон уже в контексте, статьи по теме — в подсказке
+        hide |= INFO_TOOLS
+    if not asks_to_remind(content, ctx.extra["last_reply"]):  # напоминание судьям — только по просьбе гражданина
+        hide.add("remind_judges")
+    limit = 1 if (roles_list or asks_about_news(content)) else MAX_INFO_CALLS
+    tools = limit_info_tools(make_elder_tools(ctx, mode="inbox"), state, limit=limit, hide=hide) + [make_answer_tool(box)]
     agent = bot.make_agent(bot.load_system_prompt(), tools,
                            context_blocks=[law, route_block(cfg), brief, situation], max_tool_rounds=5, name="elder",
                            require_tool=True, parallel_tool_calls=False, force_finish=lambda: bool(state.get("info_refused")))
-    last_reply = next((m.get("content") or "" for m in reversed(history) if m.get("role") == "assistant"), "")
 
     async def run_agent() -> AgentResult:
         try:

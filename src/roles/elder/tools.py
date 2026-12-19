@@ -25,6 +25,7 @@ from src.core.discord_guild import (
     has_role,
 )
 from src.core.law_index import find_articles
+from src.roles.elder.logic import asks_to_remind
 from src.core.messaging import send_to_channel_id
 from src.core.models import ElderCourtLog
 from src.core.tools import Tool, build_parameters
@@ -40,6 +41,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("basuni.elder.tools")
 
+REMIND_COOLDOWN_MINUTES = 15
 MONTHS_RU = ("января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря")
 
 
@@ -261,6 +263,31 @@ def make_elder_tools(ctx: AgentContext, *, mode: str = "inbox") -> list[Tool]:
         return ("Передано в приёмную прокуратуры. Скажи гражданину своими словами: передал прокурору, "
                 "он проверит, есть ли состав нарушения, и решит, возбуждать ли дело.")
 
+    # ---------- Напоминание судьям ----------
+    async def remind_judges(case_number: str) -> str:
+        if ctx.extra.get("mode") != "inbox":
+            return "Напомнить судьям можно по обращению гражданина."
+        if not asks_to_remind(ctx.extra.get("message_content") or "", ctx.extra.get("last_reply") or ""):
+            return ("Гражданин не просил поторопить судей — ничего не отправлено. Ответь на его вопрос и, если к месту, "
+                    "предложи: «напомнить судьям?»")
+        case = await case_svc.get_case_by_number(gid, case_number)
+        if case is None:
+            return f"Дело №{case_number} не найдено."
+        if case.stage != case_svc.IN_COURT:
+            return f"Дело №{case_number} не в суде ({case_svc.case_status_ru(case)}) — напоминать некому."
+        last = as_utc(case.last_reminder_at)
+        if last and utcnow() - last < timedelta(minutes=REMIND_COOLDOWN_MINUTES):
+            ago = case_svc.format_duration(int((utcnow() - last).total_seconds()))
+            return f"Судьям по делу №{case_number} уже напоминали {ago} назад — повторно не дёргаю. Скажи об этом гражданину."
+        reminded = await office.court.remind_case(bot.get_guild(gid), case, asked_by=ctx.extra.get("author_id"))
+        if not reminded:
+            return (f"По делу №{case_number} напоминать некому: все судьи-люди уже проголосовали или голосов хватает. "
+                    f"Если срок выйдет без голоса, недостающий голос подаст старейшина.")
+        names = ", ".join(getattr(m, "display_name", str(m.id)) for m in reminded)
+        await journal.log_event(gid, int(ctx.extra.get("channel_id") or 0), ctx.extra.get("message_id"),
+                                ctx.extra.get("author_id"), "elder_remind_judges", f"дело №{case_number}: {names}"[:400])
+        return f"Напомнил в канале суда с упоминанием: {names}. Скажи гражданину коротко, кому напомнил."
+
     # ---------- Выдача ВНЖ (только если закон даёт старейшинам это право) ----------
     async def grant_vnj(member: str, article: str, reason: str) -> str:
         if ctx.extra.get("mode") != "inbox":
@@ -396,6 +423,10 @@ def make_elder_tools(ctx: AgentContext, *, mode: str = "inbox") -> list[Tool]:
                  "summary": ("string", "Суть жалобы словами гражданина: кто, что нарушил, когда, доказательства если есть"),
                  "reason": ("string", "Почему передаёшь прокурору (коротко, со ссылкой на статью, если есть)"),
              }, required=["summary"]), refer_to_prosecutor),
+        Tool("remind_judges",
+             "НАПОМНИТЬ СУДЬЯМ по делу №N: пост в канале суда с упоминанием судей-людей, которые ещё не проголосовали. "
+             "Когда гражданин просит поторопить, позвать, «позвонить» судьям. Не чаще раза в 15 минут на дело.",
+             build_parameters({"case_number": ("string", "Номер дела")}), remind_judges),
         Tool("grant_vnj",
              "ВЫДАТЬ ВНЖ человеку по просьбе гражданина с ПМЖ — только если в законе есть статья, которая даёт старейшинам "
              "это право (сейчас по закону ВНЖ выдаёт КПП после фильтрации). Перед вызовом проверь все условия этой статьи "

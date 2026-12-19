@@ -211,6 +211,15 @@ async def get_member_roles_json_async(bot: Any, guild_id: int, query: str) -> st
         _member_json(m) for m in guild.members
         if q_fold in fold_name(m.display_name) or q_fold in fold_name(m.name)
     ]
+    # Запрос — название роли («судья», «судьи», «прокурор»): главное — кто её носит, а не у кого это слово в имени
+    stem = q_fold[:4] if len(q_fold) >= 4 else q_fold
+    roles = [r for r in _roles_split(guild)[0] if fold_name(r.name) == q_fold or (len(stem) >= 4 and stem in fold_name(r.name))]
+    if roles:
+        return json.dumps({
+            "note": f"«{q}» — это роль. Её носители — ниже, в holders; совпадения по имени — в name_matches.",
+            "holders": {r.name: [_display(m) + (" [бот]" if getattr(m, "bot", False) else "") for m in r.members] for r in roles},
+            "name_matches": matches[:10],
+        }, ensure_ascii=False)
     if not matches:
         return json.dumps({"error": f"Никто не найден по запросу «{q}»."}, ensure_ascii=False)
     return json.dumps(matches[:20], ensure_ascii=False)
