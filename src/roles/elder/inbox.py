@@ -55,7 +55,7 @@ def strip_moralizing(reply: str) -> str:
     if len(kept) == len(sentences):
         return reply
     text = " ".join(kept).strip()
-    return text or "В законе сервера это прямо не прописано."
+    return text  # пусто → ниже уйдёт DEFAULT_EMPTY_REPLY
 
 
 def split_context_line(reply: str) -> tuple[str, str | None]:
