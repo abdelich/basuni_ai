@@ -20,7 +20,7 @@ GUILD_ID = 1
 CH = {
     "elder_inbox": 101, "elder_decisions": 102, "court_inbox": 103, "court_decisions": 104,
     "council_inbox": 105, "council_deliberations": 106, "council_execution_blog": 107,
-    "law_base_precedents": 108, "law_judicial_precedents": 109,
+    "law_base_precedents": 108, "law_judicial_precedents": 109, "prosecutor_inbox": 110,
 }
 ROLE = {"pmj": 201, "elder": 202, "council": 203, "judge": 204}
 
@@ -35,6 +35,7 @@ def make_config(**overrides: Any) -> Config:
         "court": {"judges_required": 2, "deadline_hours": 16, "on_approved": "send_to_council",
                   "on_split": "send_to_council", "ai_vote_delay_seconds": 0, "elder_vote_retry_minutes": 10},
         "council": {"vote_deadline_minutes": 60, "max_destructive_actions": 2},
+        "law_map": {"enabled": False},  # карта закона ходит в модель — в тестах выключена
         "enabled_roles": ["elder", "judge"],
         "roles": {
             "elder": {"inbox_channel_key": "elder_inbox", "decisions_channel_key": "elder_decisions",

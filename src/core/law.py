@@ -122,7 +122,11 @@ class LawCache:
         return LAW_HINT + "\n\n".join(_fit_sections(sections, settings.law_max_chars))
 
     async def get(self, bot: Any, guild_id: int, config: Any) -> str:
-        """Текст закона для контекста агента (из кэша, если он свежий)."""
+        """Текст закона для контекста агента (из кэша, если он свежий) + карта закона (связи статей)."""
+        from src.core.law_map import law_map
+        return law_map.attach(await self._get_text(bot, guild_id, config), config)
+
+    async def _get_text(self, bot: Any, guild_id: int, config: Any) -> str:
         ttl = max(0, config.llm_settings().law_cache_minutes) * 60
         cached = self._text.get(guild_id)
         if cached and time.monotonic() - cached[1] < ttl:

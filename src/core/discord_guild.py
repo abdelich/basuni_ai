@@ -21,8 +21,6 @@ ROLE_LABELS_RU = {
     "vnj": "ВНЖ",
     "temporary": "Временные",
 }
-# По этим ролям в сводке перечисляем участников; по остальным — только количество
-_ROLES_WITH_MEMBERS = ("elder", "council", "judge", "prosecutor", "kpp")
 
 
 def _channel_access(ch: Any) -> tuple[list[str], list[str]]:
@@ -48,39 +46,41 @@ def _display(member: Any) -> str:
     return getattr(member, "display_name", None) or getattr(member, "name", "") or str(getattr(member, "id", "?"))
 
 
-def get_server_brief(bot: Any, guild_id: int, config: Any, max_chars: int = 6000) -> str:
+def get_server_brief(bot: Any, guild_id: int, config: Any, max_chars: int = 9000, members_per_role: int = 30) -> str:
     """
-    Компактная сводка сервера для контекста агента: каналы (id, категория, доступ) и гос-роли с участниками.
-    Подробности агент может запросить инструментами (get_channels, get_roles_and_members, get_member_roles).
+    Сводка сервера для контекста агента: ВСЕ роли с участниками (кто есть кто) и каналы (id, категория).
+    Доступы к каналам сюда не входят — их даёт инструмент get_channels (нужны редко, а контекст идёт в каждый запрос).
+    Роли идут первыми: если сводку придётся обрезать, обрежутся каналы, а не люди.
     """
     guild = bot.get_guild(guild_id)
     if not guild:
         return "Сервер недоступен (бот не на сервере или нет кэша)."
-    lines = ["[ СЕРВЕР ]", "Каналы (#имя — id — категория; доступ):"]
+    key_by_role_id = {int(rid): key for key, rid in (config.role_ids() if config else {}).items() if rid}
+    total = getattr(guild, "member_count", None) or len(getattr(guild, "members", []) or [])
+    roles = sorted((r for r in guild.roles if not r.is_default()), key=lambda r: -int(getattr(r, "position", 0) or 0))
+    service = [r for r in roles if getattr(r, "managed", False)]  # роли интеграций: у каждого бота своя, людям не выдаются
+    roles = [r for r in roles if not getattr(r, "managed", False)]
+    lines = ["[ СЕРВЕР ]",
+             f"Роли сервера: {len(roles)}, от старшей к младшей, с участниками. Это единственный источник правды «кто есть кто»: "
+             f"на вопросы о ролях и людях отвечай по этому списку полностью. Всего участников: {total}."]
+    for role in roles:
+        members = list(role.members)
+        tags = []
+        key = key_by_role_id.get(int(role.id))
+        if key:
+            tags.append(f"гос-роль: {ROLE_LABELS_RU.get(key, key)}")
+        with_ids = len(members) <= 5
+        names = ", ".join(f"{_display(m)}{f' ({m.id})' if with_ids else ''}{' [бот]' if getattr(m, 'bot', False) else ''}"
+                          for m in members[:members_per_role])
+        more = f" и ещё {len(members) - members_per_role}" if len(members) > members_per_role else ""
+        tag = f" [{'; '.join(tags)}]" if tags else ""
+        lines.append(f"«{role.name}» ({role.id}){tag} — {len(members)}: {names or 'никого'}{more}")
+    if service:
+        lines.append("Служебные роли ботов (интеграции, людям не выдаются): " + ", ".join(f"«{r.name}»" for r in service))
+    lines.append("Каналы (#имя — id — категория; кто видит канал — инструмент get_channels):")
     for ch in guild.text_channels:
         cat = ch.category.name if ch.category else "без категории"
-        viewable, denied = _channel_access(ch)
-        acc = ""
-        if viewable:
-            acc += "; видят: " + ", ".join(viewable[:6])
-        if denied:
-            acc += "; скрыт от: " + ", ".join(denied[:6])
-        lines.append(f"#{ch.name} — {ch.id} — {cat}{acc}")
-    lines.append("Гос-роли (участники перечислены полностью — это единственный источник правды «кто есть кто»):")
-    role_ids = config.role_ids() if config else {}
-    for key, rid in role_ids.items():
-        if not rid:
-            continue
-        role = guild.get_role(int(rid))
-        if not role:
-            continue
-        label = ROLE_LABELS_RU.get(key, key)
-        members = [m for m in role.members]
-        if key in _ROLES_WITH_MEMBERS:
-            names = ", ".join(f"{_display(m)} ({m.id}){' [бот]' if getattr(m, 'bot', False) else ''}" for m in members[:20])
-            lines.append(f"{label} — роль «{role.name}» ({role.id}): {names or 'никого'}")
-        else:
-            lines.append(f"{label} — роль «{role.name}» ({role.id}): {len(members)} участников")
+        lines.append(f"#{ch.name} — {ch.id} — {cat}")
     text = "\n".join(lines)
     if len(text) > max_chars:
         text = text[:max_chars] + "\n[... сводка обрезана; используй get_channels / get_roles_and_members ...]"

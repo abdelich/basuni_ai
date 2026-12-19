@@ -104,9 +104,10 @@ class JudgeBot(RoleBot):
             return "Голос записан и опубликован."
 
         return Tool(
-            "cast_vote", "Твой голос по делу: yes (за) или no (против) и обоснование по закону сервера.",
+            "cast_vote", "Твой голос по делу: yes (за) или no (против) и мотивировка.",
             build_parameters({"vote": ("string", "yes — за, no — против", ["yes", "no"]),
-                              "reasoning": ("string", "Обоснование: какие статьи закона применимы и почему")}),
+                              "reasoning": ("string", "Мотивировка, 3–6 предложений: что предлагается и что изменит, "
+                                                         "доводы за и против, ключевые статьи и их связь, твой вывод")}),
             cast_vote,
         )
 
@@ -127,7 +128,7 @@ class JudgeBot(RoleBot):
                 f"Решение старейшины: передать в суд. Обоснование старейшины: {case.elder_reasoning or '—'}\n"
                 + (f"ВНИМАНИЕ: повторное рассмотрение. {case.sent_to_court_content.splitlines()[0] if case.sent_to_court_content else ''}\n" if retrial else "")
                 + (f"История дела: {'; '.join(e.event for e in await case_svc.history(case.id))}\n" if retrial else "")
-                + f"\nСуть обращения:\n{case.initial_content or '—'}\n\nВынеси решение через cast_vote."
+                + f"\nСуть обращения:\n{case.initial_content or '—'}\n\nВынеси решение через cast_vote с мотивировкой."
             )
             outcome: dict[str, Any] = {}
             agent = self.make_agent(self.load_system_prompt(), [self._vote_tool(guild_id, case, outcome)],

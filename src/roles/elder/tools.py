@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import select, update
@@ -29,6 +29,8 @@ from src.services import appeals as appeals_svc
 from src.services.rules import PETITION_TYPES, ReturnedDecision, rejection_reason_problem
 from src.services import cases as case_svc
 from src.services import court as court_svc
+from src.services import journal
+from src.office.route import discord_time, next_steps
 
 if TYPE_CHECKING:
     from src.roles.elder.bot import ElderBot
@@ -167,16 +169,21 @@ def make_elder_tools(ctx: AgentContext, *, mode: str = "inbox") -> list[Tool]:
         n = case_svc.case_number(case)
         state["petition_done"] = f"принято, дело №{n}"
         ctx.extra["current_case_id"] = case.id
+        court = bot.config.court_settings()
+        due = utcnow() + timedelta(minutes=court.deadline_minutes)
         await office.post_elder_decision(
             f"**По делу №{n}** ({case_svc.type_label(case_type)}, обратился <@{author_id}>): "
-            f"принято решение — **одобрено, передано в суд**.\nПо причине: {reasoning}"
+            f"принято решение — **одобрено, передано в суд**.\nПо причине: {reasoning}\n{next_steps(bot.config, due)}"
         )
         sent = await office.court.send_to_court(case, actor_id=bot.user.id if bot.user else None)
         if not sent:
             return f"Дело №{n} создано и решение опубликовано, НО канал суда не найден — в суд не отправлено. Сообщи об этом гражданину."
-        return (f"Готово: дело №{n} создано, решение опубликовано в канале решений, дело передано в суд "
-                f"(срок {case_svc.format_duration(bot.config.court_settings().deadline_minutes * 60)}). "
-                f"Ответь гражданину коротко своими словами: принято, дело №{n} передано в суд.")
+        return (f"Готово: дело №{n} создано, решение опубликовано в канале решений, дело передано в суд. "
+                f"Срок суда — до {discord_time(due)}: вставь эту метку в ответ как есть, Discord покажет местное время.\n"
+                f"Ответь гражданину своими словами: принято, дело №{n} в суде. И распиши по шагам, что будет дальше, "
+                f"по блоку [ ПУТЬ ДЕЛА ]: суд (сколько судей, единогласно, до какого времени), что будет при «за», "
+                f"«против» и если судьи разойдутся, затем совет (голосование и исполнение), апелляция. "
+                f"Коротко, 4–6 строк, можно списком.")
 
     async def reject_petition(reasoning: str) -> str:
         if ctx.extra.get("mode") != "inbox":
@@ -213,16 +220,33 @@ def make_elder_tools(ctx: AgentContext, *, mode: str = "inbox") -> list[Tool]:
         state["appeal_done"] = result[:80]
         return result
 
-    # ---------- Сообщения ----------
-    allowed_channels = set(bot.config.channel_ids_for_keys(bot.config.role_config(bot.role_key).get("may_notify_channel_keys") or []))
-    allowed_channels |= {c for c in (ctx.get_channel_id("inbox"), ctx.get_channel_id("decisions")) if c}
-
-    async def send_message(channel_id: int, content: str) -> str:
-        cid = int(channel_id)
-        if cid not in allowed_channels:
-            return "Писать в этот канал старейшине нельзя. Разрешены только служебные каналы из may_notify_channel_keys."
-        sent = await send_to_channel_id(bot, cid, content)
-        return "Сообщение отправлено." if sent else "Не удалось отправить (канал не найден)."
+    # ---------- Передача в прокуратуру (по закону прокурор рассматривает обращения о нарушениях) ----------
+    async def refer_to_prosecutor(summary: str, reason: str = "") -> str:
+        if ctx.extra.get("mode") != "inbox":
+            return "Передать в прокуратуру можно только обращение гражданина в канале старейшин."
+        if state.get("referral_done"):
+            return f"Это обращение уже передано ({state['referral_done']}). Повторно не вызывай."
+        text = (summary or "").strip()
+        if len(text) < 10:
+            return "Опиши суть жалобы: кто, что нарушил, когда — словами гражданина."
+        ids = bot.config.channel_ids_for_keys(["prosecutor_inbox"])
+        if not ids:
+            return "Приёмная прокуратуры не настроена (channels.prosecutor_inbox). Подскажи гражданину обратиться туда самому."
+        author_id = ctx.extra.get("author_id")
+        where = ctx.extra.get("thread_id") or ctx.extra.get("channel_id")
+        link = f"https://discord.com/channels/{gid}/{where}/{ctx.extra.get('message_id')}" if where and ctx.extra.get("message_id") else ""
+        content = (f"📨 **Старейшина передаёт обращение на рассмотрение прокуратуры**\n"
+                   f"Обратился: <@{author_id}>\nСуть: {text}"
+                   + (f"\nПочему передано: {reason.strip()}" if (reason or "").strip() else "")
+                   + (f"\nИсходное сообщение: {link}" if link else ""))
+        sent = await send_to_channel_id(bot, ids[0], content)
+        if not sent:
+            return "Не удалось отправить в приёмную прокуратуры (канал не найден). Подскажи гражданину обратиться туда самому."
+        state["referral_done"] = "передано в прокуратуру"
+        await journal.log_event(gid, ids[0], None, int(author_id) if author_id else None, "elder_referral_prosecutor",
+                                text[:400], {"reason": (reason or "")[:400]}, legitimacy="approved")
+        return ("Передано в приёмную прокуратуры. Скажи гражданину своими словами: передал прокурору, "
+                "он проверит, есть ли состав нарушения, и решит, возбуждать ли дело.")
 
     # ---------- Список инструментов ----------
     info_tools = [
@@ -264,7 +288,8 @@ def make_elder_tools(ctx: AgentContext, *, mode: str = "inbox") -> list[Tool]:
         Tool("accept_petition",
              "ПРИНЯТЬ заявку гражданина (референдум, гражданская инициатива по ст. 19, законопроект) и передать в суд. "
              "Один вызов делает всё: создаёт дело с номером, публикует решение в канале решений, отправляет дело судьям и запускает срок. "
-             "Вызывай, когда гражданин явно просит оформить/подать/передать или согласился на твоё предложение.",
+             "Вызывай, когда гражданин просит оформить/подать/передать, согласился на твоё предложение, или ты сам видишь "
+             "в разговоре конкретное требование или предложение, которое должен рассмотреть суд.",
              build_parameters({
                  "case_type": ("string", "Тип заявки", list(PETITION_TYPES)),
                  "petition_text": ("string", "Полный текст заявки словами гражданина, без сокращений. Если суть была в его прошлых "
@@ -283,8 +308,14 @@ def make_elder_tools(ctx: AgentContext, *, mode: str = "inbox") -> list[Tool]:
                  "case_number": ("string", "Номер дела"),
                  "grounds": ("string", "Доводы гражданина: какое нарушение процедуры суда он видит (его словами)"),
              }), file_appeal),
-        Tool("send_message", "Отправить сообщение в служебный канал (только из разрешённых старейшине).",
-             build_parameters({"channel_id": ("integer", "ID канала"), "content": ("string", "Текст")}), send_message),
+        Tool("refer_to_prosecutor",
+             "ПЕРЕДАТЬ В ПРОКУРАТУРУ жалобу гражданина на нарушение закона конкретным человеком (прокурор проверяет состав нарушения). "
+             "Публикует обращение в приёмной прокуратуры с упоминанием гражданина и ссылкой на его сообщение. "
+             "Не для заявок (законопроект, инициатива, референдум — это accept_petition) и не для мнений.",
+             build_parameters({
+                 "summary": ("string", "Суть жалобы словами гражданина: кто, что нарушил, когда, доказательства если есть"),
+                 "reason": ("string", "Почему передаёшь прокурору (коротко, со ссылкой на статью, если есть)"),
+             }, required=["summary"]), refer_to_prosecutor),
         Tool("mark_court_log_legitimacy", "Пометить запись журнала надзора: approved или rejected.",
              build_parameters({"log_id": ("string", "id записи"), "legitimacy": ("string", "approved | rejected", ["approved", "rejected"])}),
              mark_court_log_legitimacy),

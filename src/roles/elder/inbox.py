@@ -17,6 +17,7 @@ from src.core.conversation_memory import (
     save_message,
 )
 from src.core.discord_guild import author_block, get_server_brief, has_role, resolve_member
+from src.office.route import route_block
 from src.core.messaging import send_long
 from src.roles.elder.logic import is_emoji_only, looks_like_petition
 from src.roles.elder.tools import make_elder_tools, now_line
@@ -47,6 +48,12 @@ _MORALIZING_RE = re.compile(
     re.IGNORECASE,
 )
 _ARTICLE_RE = re.compile(r"(ст\.|стать[яеиюй])", re.IGNORECASE)
+# Дежурные концовки gpt-4o-mini («Если есть вопросы — дай знать!»): режем последнюю фразу, если она только об этом
+_BOILERPLATE_CLOSERS = (
+    re.compile(r"^если\b[^.!?]{0,100}\b(дай знать|спрашивай|обращайся|пиши|задавай)\b", re.IGNORECASE),
+    re.compile(r"^если\b[^.!?]*\b(вопрос|тем[аыу]?\b)[^.!?]*\b(могу помочь|помогу)", re.IGNORECASE),
+    re.compile(r"^(не стесняйся|обращайся|удачи|буду рад|дай знать|спрашивай)\b", re.IGNORECASE),
+)
 
 
 def strip_moralizing(reply: str) -> str:
@@ -56,6 +63,17 @@ def strip_moralizing(reply: str) -> str:
         return reply
     text = " ".join(kept).strip()
     return text  # пусто → ниже уйдёт DEFAULT_EMPTY_REPLY
+
+
+def strip_boilerplate_closers(reply: str) -> str:
+    """Убрать с конца до двух дежурных фраз вида «Если есть вопросы — спрашивай!». Ответ целиком из них не трогаем."""
+    text = reply.rstrip()
+    for _ in range(2):
+        parts = re.split(r"(?<=[.!?])\s+|\n+", text)  # фразы и строки: список часто кончается без точки
+        if len(parts) < 2 or not any(p.search(parts[-1].strip()) for p in _BOILERPLATE_CLOSERS):
+            break
+        text = text[: text.rfind(parts[-1])].rstrip()
+    return text or reply
 
 
 def split_context_line(reply: str) -> tuple[str, str | None]:
@@ -155,7 +173,7 @@ async def handle_inbox_message(bot: "ElderBot", message: Any) -> None:
         "author_has_pmj": True,  # без ПМЖ обращение отклонено выше
     })
     agent = bot.make_agent(bot.load_system_prompt(), make_elder_tools(ctx, mode="inbox"),
-                           context_blocks=[law, brief], max_tool_rounds=8, name="elder")
+                           context_blocks=[law, route_block(cfg), brief], max_tool_rounds=8, name="elder")
 
     threshold = int(rcfg.get("thinking_only_over_chars", 40) or 40)
     if len(content) > threshold:
@@ -195,6 +213,8 @@ async def handle_inbox_message(bot: "ElderBot", message: Any) -> None:
                                   context_line, case_id=ctx.extra.get("current_case_id"))
     if rcfg.get("strip_moralizing", True):
         reply = strip_moralizing(reply) if reply else reply
+    if rcfg.get("strip_boilerplate", True):
+        reply = strip_boilerplate_closers(reply) if reply else reply
 
     marker = reply.strip().upper().rstrip(".!")
     if marker == INSULT_MARKER:

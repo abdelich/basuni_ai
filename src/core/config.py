@@ -70,6 +70,14 @@ class CourtSettings:
 
 
 @dataclass(frozen=True)
+class LawMapSettings:
+    enabled: bool = True
+    model: str = "gpt-4o"
+    path: str = "data/law_map.md"
+    retry_minutes: int = 30
+
+
+@dataclass(frozen=True)
 class LlmSettings:
     model: str = DEFAULT_MODEL
     law_max_chars: int = 24000
@@ -160,6 +168,23 @@ class Config:
         """Модель для конкретной роли: roles.<role>.model (или базовой роли) > OPENAI_MODEL > llm.model."""
         model = self.role_config(role_key).get("model")
         return str(model) if model else self.openai_model
+
+    def law_map_settings(self) -> LawMapSettings:
+        raw = self._raw.get("law_map") or {}
+        return LawMapSettings(
+            enabled=bool(raw.get("enabled", LawMapSettings.enabled)),
+            model=str(raw.get("model") or LawMapSettings.model),
+            path=str(raw.get("path") or LawMapSettings.path),
+            retry_minutes=_as_int(raw.get("retry_minutes"), LawMapSettings.retry_minutes),
+        )
+
+    def temperature_for_role(self, role_key: str) -> float | None:
+        """roles.<role>.temperature (или базовой роли). None — не передавать (модели gpt-5+ принимают только значение по умолчанию)."""
+        value = self.role_config(role_key).get("temperature")
+        try:
+            return float(value) if value is not None else None
+        except (TypeError, ValueError):
+            return None
 
     # --- Структура из YAML ---
     @property

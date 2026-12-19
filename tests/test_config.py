@@ -44,3 +44,11 @@ def test_council_settings():
     assert s.max_destructive_actions == 2
     assert s.extra_protected_channel_ids == (7, 8)
     assert "administrator" in s.forbidden_role_permissions
+
+
+def test_temperature_for_role():
+    cfg = Config({"roles": {"elder": {"temperature": 0.5}, "judge": {"temperature": "bad"}, "council": {}}})
+    assert cfg.temperature_for_role("elder") == 0.5
+    assert cfg.temperature_for_role("judge") is None  # нечисловое значение игнорируется
+    assert cfg.temperature_for_role("judge_2") is None
+    assert cfg.temperature_for_role("council_1") is None  # не задано — модель берёт своё значение по умолчанию

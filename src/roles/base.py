@@ -89,6 +89,7 @@ class RoleBot(commands.Bot, ABC):
         name: str | None = None,
         **kwargs: Any,
     ) -> Agent:
+        kwargs.setdefault("temperature", self.config.temperature_for_role(self.role_key))
         return Agent(
             system_prompt=system_prompt,
             tools=tools,
